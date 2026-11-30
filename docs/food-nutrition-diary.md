@@ -65,6 +65,16 @@ For an ordinary bowl and kitchen scale: weigh the empty bowl (or reuse its saved
 - **Resolution:** closing or measuring without `session_id` uses the single open session for that pet and/or bowl; several candidates return an error listing them.
 - Retried MCP calls with the same `idempotency_key` return the original session.
 
+## Bowl visits
+
+A bowl visit records one approach to a bowl or feeder: `started_at`/`ended_at` (RFC 3339 with offset, from the source), the household `local_date`, who it was (`visitor`: `pet`, `other_animal`, `unknown`), the `outcome` (`ate`, `accessed_no_eating`, `could_not_access`, `left_without_trying`, `unknown`), `difficulty` (`none`, `some`, `marked`, `unknown`), and optional `access_delay_s` (arrival to reaching the food, e.g. a microchip lid opening), `eating_duration_s`, `access_attempts` and a plain-words `observation_note`.
+
+- **Source-neutral.** The owner can report a visit in chat (`source_kind: manual`), or an external process the owner runs (a smart feeder log, a home camera plus a vision model) can send `source_kind: automated` with a `source_label` and identity `confidence`. Pet Health never stores video or images for visits and never calls a model for them.
+- **Idempotent.** Automated sources send a stable `external_id`; re-sending updates the unreviewed visit. An owner's confirm/dispute is never overwritten and a deleted visit is never recreated.
+- **Owner review.** The Food tab lists the last 14 days with *Looks right*, *Wrong* and *Delete*; MCP has `review_bowl_visit` (confirm, dispute, delete, restore). Disputed visits stay visible but are excluded from totals.
+- **Summaries are about recorded days only.** `summarize_bowl_visits` and the Food tab count only the pet's own, non-disputed visits. Other-animal and unidentified visits are counted separately. A day with no visits is unknown, not a missed meal, and difficulty is an observation, never a diagnosis.
+- Bowl visits are separate from weigh sessions: they say whether and how the pet ate, not how much.
+
 ## Web interface & veterinary sharing
 
 - **Per-pet Food tab (`/app?pet={id}&view=food`):** Mobile-friendly HTMX interface with selected-day intake summary, coverage banner, historical date navigation, one-tap frequent-food logging (`Ate 1`, `Ate ½`, `Refused`), manual meal/refusal capture, inline correction, undo with one-tap restore, 7/30-day trends, a server-rendered SVG Weight vs. Recorded Daily Calorie Intake chart, owner/vet target management, and household catalogue management.

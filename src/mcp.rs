@@ -785,6 +785,7 @@ fn tool_list() -> Value {
         tools.extend(lab_edit_tools());
         tools.extend(food_diary_tools());
         tools.extend(crate::food_mcp::tools());
+        tools.extend(crate::bowl_visits::tools());
         tools.extend(crate::share_mcp::tools());
     }
     list
@@ -2680,7 +2681,10 @@ async fn call_tool(
                 Some(result) => result?,
                 None => match crate::share_mcp::call(state, user, other, &args).await {
                     Some(result) => result?,
-                    None => return Err((-32601, format!("Unknown tool: {name}"))),
+                    None => match crate::bowl_visits::call(state, user, other, &args).await {
+                        Some(result) => result?,
+                        None => return Err((-32601, format!("Unknown tool: {name}"))),
+                    },
                 },
             },
         },

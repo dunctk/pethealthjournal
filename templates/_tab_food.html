@@ -300,6 +300,75 @@
     </details>
   </section>
 
+  {# 2c. Bowl visits (owner observations, feeder logs, or the owner's own camera pipeline) #}
+  {% if !bowl_visits.is_empty() %}
+  <section class="plan-log" id="bowl-visits">
+    <div class="side-label">BOWL VISITS / LAST 14 DAYS</div>
+    <h3>Bowl visits</h3>
+    <p>When {{ pet.name }} came to the bowl, whether {{ pet.name }} got in and ate, and any difficulty seen. Automated visits are observations from your own source; confirm or correct them below. Days without visits are unknown, not missed meals.</p>
+
+    <div class="vet-table-scroll">
+      <table class="vet-marker-table">
+        <caption>Daily totals ({{ pet.name }} only; disputed visits excluded)</caption>
+        <thead><tr><th>Day</th><th>Visits</th><th>Meals</th><th>Eating time</th><th>Couldn’t get in</th><th>With difficulty</th><th>Median time to get in</th><th>Other / unidentified</th></tr></thead>
+        <tbody>
+          {% for d in bowl_visit_days %}
+          <tr>
+            <td>{{ d.local_date }}</td>
+            <td>{{ d.pet_visits }}</td>
+            <td>{{ d.meals }}</td>
+            <td>{{ d.eating_label() }}</td>
+            <td>{% if d.could_not_access > 0 %}<strong>{{ d.could_not_access }}</strong>{% else %}0{% endif %}</td>
+            <td>{% if d.with_difficulty > 0 %}<strong>{{ d.with_difficulty }}</strong>{% else %}0{% endif %}</td>
+            <td>{{ d.delay_label() }}</td>
+            <td>{{ d.other_animal_visits }} / {{ d.unidentified_visits }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    {% for v in bowl_visits %}
+    <article class="food-entry-row bowl-visit-row" data-visit="{{ v.id }}">
+      <div class="food-entry-main">
+        <div class="food-entry-meta">
+          <span class="type{% if v.has_difficulty() %} active{% endif %}">{{ v.local_date }} {{ v.time_label() }}</span>
+          <span class="food-pill">{{ v.visitor_label() }}</span>
+          <span class="food-pill">{{ v.outcome_label() }}</span>
+          <span class="food-pill">{{ v.difficulty_label() }}</span>
+          {% if v.review_status != "unreviewed" %}<span class="food-pill">{{ v.review_status }}</span>{% endif %}
+        </div>
+        <h4>{{ v.outcome_label() }}{% if !v.detail_label().is_empty() %} · {{ v.detail_label() }}{% endif %}</h4>
+        {% if !v.note_text().is_empty() %}<p>{{ v.note_text() }}</p>{% endif %}
+        <small>{{ v.source_short() }}{% match v.source_label %}{% when Some with (s) %} · {{ s }}{% when None %}{% endmatch %}</small>
+      </div>
+      <div class="food-entry-actions">
+        {% if v.is_unreviewed_automated() %}
+        <form method="post" action="/food/bowl-visits/{{ v.id }}/review" hx-post="/food/bowl-visits/{{ v.id }}/review" hx-target="#food-tab" hx-swap="outerHTML">
+          <input type="hidden" name="pet_id" value="{{ pet.id }}">
+          <input type="hidden" name="selected_date" value="{{ selected_date }}">
+          <input type="hidden" name="kind" value="confirm">
+          <button class="quiet-action" type="submit">Looks right</button>
+        </form>
+        <form method="post" action="/food/bowl-visits/{{ v.id }}/review" hx-post="/food/bowl-visits/{{ v.id }}/review" hx-target="#food-tab" hx-swap="outerHTML">
+          <input type="hidden" name="pet_id" value="{{ pet.id }}">
+          <input type="hidden" name="selected_date" value="{{ selected_date }}">
+          <input type="hidden" name="kind" value="dispute">
+          <button class="quiet-action" type="submit">Wrong</button>
+        </form>
+        {% endif %}
+        <form method="post" action="/food/bowl-visits/{{ v.id }}/review" hx-post="/food/bowl-visits/{{ v.id }}/review" hx-target="#food-tab" hx-swap="outerHTML">
+          <input type="hidden" name="pet_id" value="{{ pet.id }}">
+          <input type="hidden" name="selected_date" value="{{ selected_date }}">
+          <input type="hidden" name="kind" value="delete">
+          <button class="quiet-action" type="submit">Delete</button>
+        </form>
+      </div>
+    </article>
+    {% endfor %}
+  </section>
+  {% endif %}
+
   {# 3. Quick manual food & refusal logging form #}
   <section class="plan-log">
     <div class="side-label">MANUAL ENTRY</div>

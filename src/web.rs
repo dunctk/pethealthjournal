@@ -106,6 +106,10 @@ pub fn router(state: AppState) -> Router {
             "/food/sessions/{id}/reopen",
             post(reopen_feeding_session_route),
         )
+        .route(
+            "/food/bowl-visits/{id}/review",
+            post(review_bowl_visit_route),
+        )
         .route("/food/targets", post(set_food_target_route))
         .route("/food/targets/clear", post(clear_food_target_route))
         .route("/symptoms", post(create_symptom))
@@ -1553,6 +1557,18 @@ async fn render_food_tab(
         .filter(|v| v.session.status != "open")
         .take(6)
         .collect();
+    let bowl_visits = crate::bowl_visits::list_visits(
+        &state.db,
+        household_id,
+        pet.id,
+        &crate::bowl_visits::since_date(14),
+        false,
+        200,
+    )
+    .await?;
+    let bowl_visit_days = crate::bowl_visits::summarize(&bowl_visits);
+    let bowl_visits: Vec<crate::bowl_visits::BowlVisit> =
+        bowl_visits.into_iter().take(12).collect();
 
     Ok(TabFoodTemplate {
         pet: pet.clone(),
@@ -1571,6 +1587,8 @@ async fn render_food_tab(
         bowls,
         open_sessions,
         recent_sessions,
+        bowl_visits,
+        bowl_visit_days,
         active_target,
         notice,
         error_msg,
@@ -4985,6 +5003,8 @@ struct TabFoodTemplate {
     bowls: Vec<crate::feeding_sessions::Bowl>,
     open_sessions: Vec<crate::feeding_sessions::SessionView>,
     recent_sessions: Vec<crate::feeding_sessions::SessionView>,
+    bowl_visits: Vec<crate::bowl_visits::BowlVisit>,
+    bowl_visit_days: Vec<crate::bowl_visits::DaySummary>,
     active_target: Option<crate::nutrition::NutritionTarget>,
     notice: Option<String>,
     error_msg: Option<String>,
@@ -5631,6 +5651,36 @@ async fn cancel_feeding_session_route(
         Ok(format!(
             "Cancelled session #{id}; nothing recorded as eaten."
         ))
+    })
+    .await
+}
+
+async fn review_bowl_visit_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    let action = form.kind.clone().unwrap_or_default();
+    let note = form.reason.clone();
+    food_library_action(&state, &user, &headers, &form, |pet| async move {
+        let visit = crate::bowl_visits::get_visit(&db_, hh, id)
+            .await?
+            .filter(|v| v.pet_id == pet.id)
+            .ok_or_else(|| anyhow::anyhow!("That visit is not one of this pet's."))?;
+        crate::bowl_visits::review_visit(&db_, hh, &actor, visit.id, &action, note.as_deref())
+            .await?;
+        Ok(match action.as_str() {
+            "confirm" => format!("Confirmed the {} visit.", visit.time_label()),
+            "dispute" => format!(
+                "Marked the {} visit as wrong; it no longer counts in totals.",
+                visit.time_label()
+            ),
+            "delete" => format!("Deleted the {} visit.", visit.time_label()),
+            _ => format!("Restored the {} visit.", visit.time_label()),
+        })
     })
     .await
 }

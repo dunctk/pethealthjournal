@@ -3,6 +3,7 @@ mod agent;
 mod analytes;
 mod auth;
 mod billing;
+mod bowl_visits;
 mod clinical_cases;
 mod config;
 mod db;

@@ -711,6 +711,7 @@ async fn every_mcp_tool_works_end_to_end_with_household_isolation() {
     lab_integrity_scenario(&mut h, &owner, &stranger).await;
     food_diary_scenario(&mut h, &owner, &stranger).await;
     food_library_and_weigh_scenario(&mut h, &owner, &stranger).await;
+    bowl_visit_scenario(&mut h, &owner, &stranger).await;
 
     // Every listed tool was exercised, except provider-backed ones.
     let missing: Vec<_> = tools
@@ -1745,6 +1746,128 @@ async fn food_library_and_weigh_scenario(h: &mut Harness, owner: &str, stranger:
         owner,
         "delete_pet",
         json!({"pet_id": pet_id, "confirm_name": "Tama", "confirm": true}),
+    )
+    .await;
+}
+
+async fn bowl_visit_scenario(h: &mut Harness, owner: &str, stranger: &str) {
+    let pet = h
+        .ok(owner, "add_pet", json!({"name":"Kuro","species":"Cat"}))
+        .await;
+    let pet_id = pet["pet_id"].as_i64().unwrap();
+    let start = chrono::Utc::now() - chrono::Duration::minutes(30);
+    let args = json!({
+        "pet_id": pet_id,
+        "started_at": start.to_rfc3339(),
+        "ended_at": (start + chrono::Duration::seconds(140)).to_rfc3339(),
+        "visitor": "pet",
+        "outcome": "ate",
+        "difficulty": "some",
+        "access_delay_s": 9.5,
+        "eating_duration_s": 95,
+        "access_attempts": 2,
+        "observation_note": "Pawed at the lid once before it opened.",
+        "source_kind": "automated",
+        "source_label": "home camera + vision model",
+        "confidence": 0.92,
+        "device_id": "frigate:test_cam",
+        "external_id": "test-cam:1"
+    });
+    let first = h.ok(owner, "record_bowl_visit", args.clone()).await;
+    assert_eq!(first["created"], true);
+    let visit_id = first["visit"]["id"].as_i64().unwrap();
+    // Re-sending the same external_id updates rather than duplicates.
+    let again = h.ok(owner, "record_bowl_visit", args.clone()).await;
+    assert_eq!(again["updated"], true);
+    assert_eq!(again["visit"]["id"], visit_id);
+    // Other households can neither write for this pet nor see its visits.
+    assert!(
+        h.err(stranger, "record_bowl_visit", args.clone())
+            .await
+            .contains("not in this household")
+    );
+    assert!(
+        h.err(stranger, "list_bowl_visits", json!({"pet_id": pet_id}))
+            .await
+            .contains("not in this household")
+    );
+    let manual = h
+        .ok(
+            owner,
+            "record_bowl_visit",
+            json!({
+                "pet_id": pet_id,
+                "started_at": (start + chrono::Duration::minutes(10)).to_rfc3339(),
+                "visitor": "other_animal",
+                "outcome": "could_not_access",
+                "difficulty": "unknown",
+                "observation_note": "The neighbour's cat tried her feeder."
+            }),
+        )
+        .await;
+    assert_eq!(manual["visit"]["source_kind"], "manual");
+
+    let listed = h
+        .ok(
+            owner,
+            "list_bowl_visits",
+            json!({"pet_id": pet_id, "days": 2}),
+        )
+        .await;
+    assert_eq!(listed["visits"].as_array().unwrap().len(), 2);
+    let summary = h
+        .ok(
+            owner,
+            "summarize_bowl_visits",
+            json!({"pet_id": pet_id, "days": 2}),
+        )
+        .await;
+    let day = &summary["days"][0];
+    assert_eq!(day["pet_visits"], 1);
+    assert_eq!(day["meals"], 1);
+    assert_eq!(day["with_difficulty"], 1);
+    assert_eq!(day["other_animal_visits"], 1);
+    assert!(
+        summary["caveat"]
+            .as_str()
+            .unwrap()
+            .contains("not that the pet did not eat")
+    );
+
+    let disputed = h
+        .ok(
+            owner,
+            "review_bowl_visit",
+            json!({"visit_id": visit_id, "action": "dispute", "note": "That was Miso"}),
+        )
+        .await;
+    assert_eq!(disputed["visit"]["review_status"], "disputed");
+    let summary = h
+        .ok(
+            owner,
+            "summarize_bowl_visits",
+            json!({"pet_id": pet_id, "days": 2}),
+        )
+        .await;
+    assert_eq!(summary["days"][0]["pet_visits"], 0);
+    assert_eq!(summary["days"][0]["disputed_excluded"], 1);
+    // An owner's review is never overwritten by a re-send.
+    let resent = h.ok(owner, "record_bowl_visit", args).await;
+    assert_eq!(resent["updated"], false);
+    assert_eq!(resent["visit"]["review_status"], "disputed");
+    assert!(
+        h.err(
+            stranger,
+            "review_bowl_visit",
+            json!({"visit_id": visit_id, "action": "delete"})
+        )
+        .await
+        .contains("not in this household")
+    );
+    h.ok(
+        owner,
+        "delete_pet",
+        json!({"pet_id": pet_id, "confirm_name": "Kuro", "confirm": true}),
     )
     .await;
 }

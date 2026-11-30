@@ -427,6 +427,7 @@ pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
     }
     db.execute(stmt(crate::feeding_sessions::MIGRATION_SQL))
         .await?;
+    db.execute(stmt(crate::bowl_visits::MIGRATION_SQL)).await?;
     db.execute(stmt(
         r#"
         CREATE TABLE IF NOT EXISTS household_subscriptions (
@@ -1757,7 +1758,7 @@ pub async fn delete_pet(
         .collect::<Result<Vec<_>, _>>()?;
     let mut removed = std::collections::BTreeMap::new();
     // Children before parents so foreign keys hold even with enforcement on.
-    let steps: [(&str, &str); 23] = [
+    let steps: [(&str, &str); 24] = [
         (
             "clinical_cases",
             "DELETE FROM clinical_cases WHERE household_id=? AND pet_id=?",
@@ -1777,6 +1778,10 @@ pub async fn delete_pet(
         (
             "feeding_sessions",
             "DELETE FROM feeding_sessions WHERE household_id=? AND pet_id=?",
+        ),
+        (
+            "bowl_visits",
+            "DELETE FROM bowl_visits WHERE household_id=? AND pet_id=?",
         ),
         (
             "feeding_bowls_unassigned",
