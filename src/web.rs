@@ -103,6 +103,31 @@ pub fn router(state: AppState) -> Router {
         .route("/events/{id}/summary", post(update_event_summary))
         .route("/shares", post(create_share))
         .route("/shares/{id}/revoke", post(revoke_share))
+        .route("/shares/{id}/preview", get(crate::share_web::owner_preview))
+        .route(
+            "/shares/{id}/preview/brief",
+            get(crate::share_web::owner_brief),
+        )
+        .route(
+            "/shares/{id}/preview/measurements.csv",
+            get(crate::share_web::owner_csv),
+        )
+        .route(
+            "/shares/{id}/preview/labs/{report_id}/original",
+            get(crate::share_web::owner_lab_original),
+        )
+        .route(
+            "/shares/{id}/preview/photos/{photo_id}",
+            get(crate::share_web::owner_photo),
+        )
+        .route(
+            "/shares/{id}/settings",
+            get(crate::share_web::settings_get_saved).post(crate::share_web::settings_post),
+        )
+        .route(
+            "/shares/{id}/translations",
+            get(crate::share_web::translations_get).post(crate::share_web::translations_post),
+        )
         .route("/account", get(account_page))
         .route(
             "/account/household",
@@ -150,7 +175,22 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/oauth/google/start", get(google_start))
         .route("/oauth/google/callback", get(google_callback))
-        .route("/share/{token}", get(shared_pet))
+        .route("/share/{token}", get(crate::share_web::dashboard))
+        .route("/share/{token}/brief", get(crate::share_web::brief))
+        .route(
+            "/share/{token}/measurements.csv",
+            get(crate::share_web::csv),
+        )
+        .route(
+            "/share/{token}/labs/{report_id}/original",
+            get(crate::share_web::lab_original),
+        )
+        .route(
+            "/share/{token}/photos/{photo_id}",
+            get(crate::share_web::photo),
+        )
+        .route("/static/share.js", get(crate::share_web::share_js))
+        .route("/static/share.css", get(crate::share_web::share_css))
         .route(
             "/mcp",
             post(crate::mcp::endpoint)
@@ -4100,6 +4140,10 @@ struct ShareForm {
     pet_id: i64,
     label: String,
     days: i64,
+    default_lang: Option<String>,
+    consultation_reason: Option<String>,
+    share_lab_originals: Option<String>,
+    share_photos: Option<String>,
 }
 
 async fn create_share(
@@ -4114,6 +4158,15 @@ async fn create_share(
         return Err(AppError::not_found());
     }
     let label = clean_required(&form.label, 120, "Vet or clinic")?;
+    let settings = crate::share_data::ShareSettingsInput {
+        default_lang: form.default_lang.clone().unwrap_or_else(|| "en".into()),
+        consultation_reason: form.consultation_reason.clone(),
+        share_lab_originals: form.share_lab_originals.is_some(),
+        share_photos: form.share_photos.is_some(),
+        ..Default::default()
+    }
+    .validate(Utc::now().date_naive())
+    .map_err(|e| AppError::validation(e.to_string()))?;
     let created = db::create_share(
         &state.db,
         user.household_id,
@@ -4121,6 +4174,14 @@ async fn create_share(
         form.pet_id,
         label,
         form.days,
+    )
+    .await?;
+    crate::share_data::update_share_settings(
+        &state.db,
+        user.household_id,
+        &user.audit_actor(),
+        created.id,
+        &settings,
     )
     .await?;
     let shares = db::list_shares(&state.db, user.household_id).await?;
@@ -4140,65 +4201,6 @@ async fn revoke_share(
     render(&SharesTemplate {
         shares,
         new_share_path: None,
-    })
-}
-
-async fn shared_pet(
-    State(state): State<AppState>,
-    Path(token): Path<String>,
-) -> Result<Html<String>, AppError> {
-    let (grant, pet) = db::resolve_share(&state.db, &token)
-        .await?
-        .ok_or_else(AppError::not_found)?;
-    // All private tables are read only after token resolution; this same GET
-    // is checked again on every access, so expiry and revocation apply to all details.
-    const SHARE_TIMELINE_LIMIT: u64 = 400;
-    let entries = db::list_timeline(
-        &state.db,
-        grant.household_id,
-        pet.id,
-        None,
-        SHARE_TIMELINE_LIMIT,
-    )
-    .await?;
-    let lab_reports = db::list_lab_reports(&state.db, grant.household_id, pet.id).await?;
-    let prescriptions = db::list_prescriptions(&state.db, grant.household_id, pet.id, 80).await?;
-    let listed = crate::clinical_cases::list(&state.db, grant.household_id, pet.id).await?;
-    let mut cases = Vec::new();
-    for investigation in listed {
-        if let Some(detail) =
-            crate::clinical_cases::get(&state.db, grant.household_id, investigation.id).await?
-        {
-            cases.push(detail);
-        }
-    }
-    let timeline = crate::vet_share::build_timeline(entries, &cases);
-    let charts = crate::vet_share::charts(&lab_reports);
-    let weights = db::list_weights(&state.db, grant.household_id, pet.id).await?;
-    let today = Utc::now().date_naive();
-    let nutrition = crate::nutrition::load_trend_report(
-        &state.db,
-        grant.household_id,
-        pet.id,
-        today - chrono::Duration::days(29),
-        today,
-    )
-    .await?;
-    let nutrition_chart = crate::nutrition::build_weight_calorie_chart(
-        &nutrition.daily,
-        &weights,
-        nutrition.active_target.as_ref(),
-    );
-    render(&SharedPetTemplate {
-        grant,
-        pet,
-        timeline,
-        timeline_limit: SHARE_TIMELINE_LIMIT,
-        charts,
-        cases,
-        prescriptions,
-        nutrition,
-        nutrition_chart,
     })
 }
 
@@ -4633,6 +4635,11 @@ pub(crate) fn invite_form_same_origin(state: &AppState, headers: &HeaderMap) -> 
     !state.config.production || same_origin(&Method::POST, headers)
 }
 
+/// CSRF origin check for routes outside this module.
+pub(crate) fn form_origin_ok(state: &AppState, headers: &HeaderMap) -> bool {
+    require_form_origin(state, headers).is_ok()
+}
+
 fn require_form_origin(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
     if !state.config.production || same_origin(&Method::POST, headers) {
         Ok(())
@@ -5000,20 +5007,6 @@ struct TimelineOlderTemplate {
 struct SharesTemplate {
     shares: Vec<ShareGrant>,
     new_share_path: Option<String>,
-}
-
-#[derive(Template)]
-#[template(path = "shared_pet.html")]
-struct SharedPetTemplate {
-    grant: ShareGrant,
-    pet: Pet,
-    timeline: Vec<crate::vet_share::ShareTimelineItem>,
-    timeline_limit: u64,
-    charts: Vec<crate::vet_share::MarkerChart>,
-    cases: Vec<crate::clinical_cases::CaseDetail>,
-    prescriptions: Vec<MedicationPrescription>,
-    nutrition: crate::nutrition::NutritionTrendReport,
-    nutrition_chart: crate::nutrition::WeightCalorieChart,
 }
 
 #[derive(Debug)]

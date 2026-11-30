@@ -506,11 +506,12 @@ async fn every_mcp_tool_works_end_to_end_with_household_isolation() {
     let path = url.trim_start_matches("http://app.test");
     let (share_status, share_body) = h.get(path).await;
     assert_eq!(share_status, StatusCode::OK);
-    assert!(share_body.contains("id=\"clinical-timeline\""));
-    assert!(share_body.contains("id=\"blood-markers\""));
-    assert!(share_body.contains("vet-timeline-entry"));
+    assert!(share_body.contains("id=\"record\""));
+    assert!(share_body.contains("id=\"trends\""));
+    assert!(share_body.contains("id=\"sync\""));
+    assert!(share_body.contains("class=\"rec "));
     assert!(
-        share_body.contains("vet-chart"),
+        share_body.contains("<svg class=\"chart"),
         "blood markers should render an SVG chart"
     );
     assert!(
@@ -518,6 +519,15 @@ async fn every_mcp_tool_works_end_to_end_with_household_isolation() {
         "lab analyte aliases should be unified"
     );
     assert!(share_body.contains("Prescription history"));
+    vet_share_preparation_scenario(
+        &mut h,
+        &owner,
+        &stranger,
+        pet_id,
+        share["share_id"].as_i64().unwrap(),
+        path,
+    )
+    .await;
     assert!(
         !share_body.contains("009123456789012"),
         "private microchip must not be exposed"
@@ -1323,6 +1333,115 @@ async fn food_diary_scenario(h: &mut Harness, owner: &str, stranger: &str) {
         owner,
         "delete_pet",
         json!({"pet_id": pet_id, "confirm_name": "Nori", "confirm": true}),
+    )
+    .await;
+}
+
+/// Consultation preparation, MCP-supplied translations and vital signs on a
+/// live share; checks they appear for the vet and stay household-scoped.
+async fn vet_share_preparation_scenario(
+    h: &mut Harness,
+    owner: &str,
+    stranger: &str,
+    pet_id: i64,
+    share_id: i64,
+    path: &str,
+) {
+    h.err(
+        owner,
+        "update_vet_share",
+        json!({"share_id":share_id,"consultation_reason":"x","confirm":false}),
+    )
+    .await;
+    h.err(
+        stranger,
+        "update_vet_share",
+        json!({"share_id":share_id,"consultation_reason":"x","confirm":true}),
+    )
+    .await;
+    let updated = h
+        .ok(
+            owner,
+            "update_vet_share",
+            json!({"share_id":share_id,"default_language":"es","notes_language":"en","consultation_reason":"Recheck appetite after dose change","owner_questions":["Should we repeat the blood test?"],"confirm":true}),
+        )
+        .await;
+    assert_eq!(updated["default_language"], "es");
+    let future = h
+        .err(
+            owner,
+            "update_vet_share",
+            json!({"share_id":share_id,"previous_consultation_on":"2999-01-01","confirm":true}),
+        )
+        .await;
+    assert!(future.contains("future"), "{future}");
+
+    h.err(stranger, "record_vital_sign", json!({"pet_id":pet_id,"kind":"resting_respiratory_rate","value":24,"source":"owner_measured","message":"x"})).await;
+    let bad = h.err(owner, "record_vital_sign", json!({"pet_id":pet_id,"kind":"resting_respiratory_rate","value":2400,"source":"owner_measured","message":"typo"})).await;
+    assert!(bad.contains("between"), "{bad}");
+    let vital = h
+        .ok(owner, "record_vital_sign", json!({"pet_id":pet_id,"kind":"resting_respiratory_rate","value":24,"measured_days_ago":1,"context":"sleeping at home","source":"owner_measured","message":"Counted 24 breaths a minute while asleep"}))
+        .await;
+    h.ok(owner, "record_vital_sign", json!({"pet_id":pet_id,"kind":"blood_pressure","value":150,"diastolic":90,"source":"owner_relayed_vet","message":"Clinic said BP 150/90"})).await;
+    let vitals = h
+        .ok(owner, "list_vital_signs", json!({"pet_id":pet_id}))
+        .await;
+    assert_eq!(vitals["items"].as_array().unwrap().len(), 2);
+    h.err(stranger, "list_vital_signs", json!({"pet_id":pet_id}))
+        .await;
+
+    let listed = h
+        .ok(
+            owner,
+            "list_share_translations",
+            json!({"pet_id":pet_id,"language":"es"}),
+        )
+        .await;
+    let items = listed["items"].as_array().unwrap();
+    let reason = items
+        .iter()
+        .find(|i| i["source_kind"] == "share" && i["field"] == "consultation_reason")
+        .expect("consultation reason is translatable");
+    assert_eq!(reason["status"], "missing");
+    h.err(stranger, "save_share_translations", json!({"pet_id":pet_id,"language":"es","translations":[{"source_kind":"share","source_id":share_id,"field":"consultation_reason","source_hash":reason["source_hash"],"translated_text":"x"}]})).await;
+    let saved = h
+        .ok(owner, "save_share_translations", json!({"pet_id":pet_id,"language":"es","owner_approved":true,"translations":[
+            {"source_kind":"share","source_id":share_id,"field":"consultation_reason","source_hash":reason["source_hash"],"translated_text":"Revisión del apetito tras el cambio de dosis"},
+            {"source_kind":"share","source_id":share_id,"field":"consultation_reason","source_hash":"stale","translated_text":"no"}
+        ]}))
+        .await;
+    assert_eq!(saved["saved"], 1);
+    assert_eq!(saved["rejected"].as_array().unwrap().len(), 1);
+
+    // The vet sees Spanish by default, the approved translation, the original
+    // on demand, and the vital sign; English remains one tap away.
+    let (status, body) = h.get(path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("<html lang=\"es\""),
+        "owner default language applies"
+    );
+    assert!(body.contains("Revisión del apetito tras el cambio de dosis"));
+    assert!(
+        body.contains("Recheck appetite after dose change"),
+        "original stays available"
+    );
+    assert!(body.contains("Should we repeat the blood test?"));
+    assert!(body.contains("Frecuencia respiratoria en reposo"));
+    let (_, en) = h.get(&format!("{path}?lang=en")).await;
+    assert!(en.contains("<html lang=\"en\""));
+    assert!(en.contains("Recheck appetite after dose change"));
+
+    h.err(
+        stranger,
+        "delete_vital_sign",
+        json!({"vital_id":vital["vital"]["id"]}),
+    )
+    .await;
+    h.ok(
+        owner,
+        "delete_vital_sign",
+        json!({"vital_id":vital["vital"]["id"]}),
     )
     .await;
 }

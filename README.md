@@ -10,6 +10,10 @@ The first complete workflow is intentionally direct:
 
 The application also creates expiring, revocable, read-only vet links. Share tokens are stored only as SHA-256 hashes and are displayed to the owner once.
 
+## Veterinary share dashboard
+
+A vet link opens a bilingual (EN/ES) clinical dashboard with no account needed, on phone or desktop. It includes an appointment overview (reason, owner questions, current prescriptions, recent changes, latest labs and weight, changes since the previous consultation, missing information), lab and weight trends on a true date axis with per-result reference intervals, a synchronized treatment/symptom/nutrition timeline, problem-oriented investigations, a filterable record, opt-in original lab files and photos, a printable ES+EN brief and a CSV export. Owners prepare it from the Sharing tab or with MCP (`create_vet_share`, `update_vet_share`, `list_share_translations`, `save_share_translations`, `record_vital_sign`). The server never calls a model to translate. See [docs/vet-share-dashboard.md](docs/vet-share-dashboard.md).
+
 ## Clinical investigations
 
 Track unresolved problems across symptoms, treatments, responses, vet findings and open questions without conflating hypotheses with diagnoses. Open Clinical investigations on the pet dashboard or use MCP tools such as open_clinical_case, add_clinical_case_update, add_clinical_hypothesis and get_vet_case_brief. Existing expiring, revocable vet-share pages include case summaries. See [documentation](docs/clinical-investigations.md).

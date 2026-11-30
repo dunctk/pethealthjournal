@@ -2,10 +2,14 @@
   <section class="share-box">
     <div class="side-label">SHARE WITH YOUR VET</div>
     <h2>Share {{ pet.name }}'s history</h2>
-    <p>Create a link your vet can view. It expires automatically.</p>
+    <p>Create a read-only link your vet can open on any phone or computer, without an account. It expires automatically and you can stop it at any time.</p>
     <form hx-post="/shares" hx-target="#shares-region" hx-swap="outerHTML" class="share-form">
       <input type="hidden" name="pet_id" value="{{ pet.id }}"><label>Vet or clinic<input required maxlength="120" name="label" placeholder="Dr. Ruiz"></label>
       <label>Expires<select name="days"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">90 days</option></select></label>
+      <label>Vet sees<select name="default_lang"><option value="en" selected>English first</option><option value="es">Español primero</option></select></label>
+      <label class="share-wide">Reason for consultation (optional)<input maxlength="1200" name="consultation_reason" placeholder="e.g. Recheck kidney values; eating less since dose change"></label>
+      <label class="share-check"><input type="checkbox" name="share_lab_originals" value="1"> Include original lab report files</label>
+      <label class="share-check"><input type="checkbox" name="share_photos" value="1"> Include appearance photos</label>
       <button class="button secondary" type="submit">Create vet link</button>
     </form>
     {% include "_shares.html" %}

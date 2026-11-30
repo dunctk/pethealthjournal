@@ -129,6 +129,9 @@ pub struct MedicationPrescription {
     pub ended_on: Option<String>,
     pub status: String,
     pub raw_input: Option<String>,
+    /// When the plan row was recorded/last changed (not the treatment date).
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
 }
 
 /// A structured medication-regimen change inferred from the owner's wording.

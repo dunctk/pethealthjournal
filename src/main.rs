@@ -9,6 +9,7 @@ mod db;
 mod domain;
 mod email;
 mod entitlements;
+mod i18n;
 mod insights;
 #[cfg(test)]
 mod invitation_tests;
@@ -27,7 +28,13 @@ mod nutrition_tests;
 mod ocr;
 mod passports;
 mod photos;
+mod share_data;
+mod share_mcp;
+#[cfg(test)]
+mod share_tests;
+mod share_web;
 mod storage;
+mod vet_dashboard;
 mod vet_share;
 mod web;
 

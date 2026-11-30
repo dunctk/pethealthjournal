@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Vet link settings · {{ pet_name }}</title>
+  <link rel="stylesheet" href="/static/share.css">
+</head>
+<body class="vs owner-page">
+<main class="owner-main">
+  <p><a href="/app">← Back to Pet Health Journal</a></p>
+  <h1>Prepare {{ pet_name }}'s vet link</h1>
+  <p class="help">Shared with <strong>{{ label }}</strong> · expires {{ expires }}. Changes apply immediately to the live read-only link; the link itself does not change.</p>
+  {% if saved %}<p class="ok" role="status">Saved. <a href="/shares/{{ share_id }}/preview">Preview exactly what the vet sees</a>.</p>{% endif %}
+  {% if let Some(e) = error %}<p class="warn" role="alert">{{ e }}</p>{% endif %}
+  <form method="post" action="/shares/{{ share_id }}/settings" class="owner-form">
+    <fieldset>
+      <legend>Consultation</legend>
+      <label>Reason for consultation
+        <textarea name="consultation_reason" rows="3" maxlength="1200" placeholder="e.g. Recheck of kidney values and reduced appetite since the dose change">{% if let Some(r) = s.consultation_reason %}{{ r }}{% endif %}</textarea></label>
+      <label>Questions for the vet (one per line)
+        <textarea name="owner_questions" rows="4" maxlength="5000">{{ questions_text }}</textarea></label>
+      <div class="two">
+        <label>Appointment date <input type="date" name="consultation_on" value="{% if let Some(d) = s.consultation_on %}{{ d }}{% endif %}"></label>
+        <label>Previous consultation (actual date, if known) <input type="date" name="previous_consultation_on" value="{% if let Some(d) = s.previous_consultation_on %}{{ d }}{% endif %}"></label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Language</legend>
+      <div class="two">
+        <label>Vet sees this language first
+          <select name="default_lang"><option value="en"{% if s.default_lang == "en" %} selected{% endif %}>English</option><option value="es"{% if s.default_lang == "es" %} selected{% endif %}>Español</option></select></label>
+        <label>My notes are written in
+          <select name="notes_lang">
+            <option value="unknown"{% if s.notes_lang == "unknown" %} selected{% endif %}>Not specified</option>
+            <option value="en"{% if s.notes_lang == "en" %} selected{% endif %}>English</option>
+            <option value="es"{% if s.notes_lang == "es" %} selected{% endif %}>Spanish</option>
+            <option value="mixed"{% if s.notes_lang == "mixed" %} selected{% endif %}>Mixed</option>
+          </select></label>
+      </div>
+      <p class="note">Free-text notes are never machine-translated on page open. Add approved translations with your AI assistant (MCP <code>list_share_translations</code> / <code>save_share_translations</code>) or <a href="/shares/{{ share_id }}/translations?lang=es">type them yourself</a>. The vet can always see your original wording.</p>
+    </fieldset>
+    <fieldset>
+      <legend>Source documents (off unless you choose)</legend>
+      <label class="check"><input type="checkbox" name="share_lab_originals" value="1"{% if s.share_lab_originals %} checked{% endif %}> Share original laboratory report files ({{ lab_originals }} available)</label>
+      <label class="check"><input type="checkbox" name="share_photos" value="1"{% if s.share_photos %} checked{% endif %}> Share this pet's appearance photos ({{ photos }}); location metadata is removed</label>
+      <p class="note">Passports, microchip numbers and household documents are never shared.</p>
+    </fieldset>
+    <button class="btn btn-primary" type="submit">Save</button>
+    <a class="btn" href="/shares/{{ share_id }}/preview">Preview vet view</a>
+    <a class="btn" href="/shares/{{ share_id }}/preview/brief">Bilingual brief (print)</a>
+  </form>
+</main>
+</body>
+</html>

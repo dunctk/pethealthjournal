@@ -30,6 +30,9 @@
 - The LLM never receives database write access and never supplies authoritative timestamps.
 - Preserve the user's original health-event wording alongside structured fields.
 - Vet access must be revocable, expiring, least-privilege, and non-enumerable.
+- The vet share dashboard (`src/share_web.rs`, `src/vet_dashboard.rs`) re-resolves the hashed token (expiry, revocation, household, pet) on every route, including brief, CSV and document routes. Document/photo routes also check per-share scope (`share_lab_originals`, `share_photos`, default off) and that the record belongs to the shared pet. Shared photos are served only after metadata stripping. Share pages load no third-party resources (strict share CSP).
+- Never machine-translate on share open. Free-text translations come from the MCP client or the owner (`save_share_translations`, `/shares/{id}/translations`), are tied to a hash of the source wording, go stale when it changes, and the original is always viewable. Never translate drug names, printed lab values, units or reference intervals.
+- Unknown dates stay unknown on the dashboard: never plot recording dates as treatment or observation dates; undated items are listed separately.
 - `PRODUCTION=true` always stores SQLite data at `/persistent/pethealth.sqlite`.
 - Never commit real pet health records, database files, credentials, or share tokens.
 - AI output and linked knowledge are context, not diagnosis.

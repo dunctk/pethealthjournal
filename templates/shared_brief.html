@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="{{ t.code() }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow,noarchive">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ pet_name }} · {{ t.t("brief_title") }}</title>
+  <link rel="stylesheet" href="/static/share.css">
+  <script src="/static/share.js" defer></script>
+</head>
+{%- macro lt(x, tr) -%}
+{{ x.text }}{% if x.is_translated() %} <span class="brief-orig">({{ tr.t("original_text") }}: “{{ x.original }}”)</span>{% elif x.is_untranslated() %} <span class="brief-orig">[{{ tr.t("untranslated") }}]</span>{% elif x.is_stale() %} <span class="brief-orig">[{{ tr.t("translation_stale") }}]</span>{% endif %}
+{%- endmacro -%}
+<body class="brief-body">
+<div class="brief-toolbar no-print">
+  <a class="btn" href="{{ back_href }}">← {{ t.t("back_to_record") }}</a>
+  <button class="btn btn-primary" type="button" data-print>{{ t.t("print") }}</button>
+  <span class="muted">{{ t.t("bilingual_print") }} · A4</span>
+</div>
+{% for p in pages %}
+<article class="brief-page" lang="{{ p.t.code() }}" aria-label="{% if p.t.is_es() %}{{ t.t("page_es") }}{% else %}{{ t.t("page_en") }}{% endif %}">
+  <header class="brief-head">
+    <div>
+      <p class="brief-kicker">{{ p.t.t("brief_title") }} · {{ p.t.t("readonly_badge") }}</p>
+      <h1>{{ p.d.header.name }}</h1>
+      <p>{{ p.d.header.species }}{% if let Some(b) = p.d.header.breed %} · {{ b }}{% endif %}{% if let Some(a) = p.d.header.age %} · {{ a }}{% endif %}{% if let Some(w) = p.d.header.latest_weight %} · {{ p.t.t("latest_weight") }}: {{ w }}{% if let Some(wd) = p.d.header.latest_weight_date %} ({{ wd }}){% endif %}{% endif %}</p>
+    </div>
+    <div class="brief-meta"><span>{{ p.t.code()|upper }}</span><small>{{ generated }}</small></div>
+  </header>
+
+  <section>
+    <h2>{{ p.t.t("consult_reason") }}</h2>
+    {% if let Some(r) = p.d.overview.reason %}<p>{% call lt(r, p.t) %}</p>{% else %}<p class="brief-missing">{{ p.t.t("consult_reason_missing") }}</p>{% endif %}
+    {% if let Some(a) = p.d.overview.appointment %}<p>{{ p.t.t("appointment") }}: {{ a }}</p>{% endif %}
+  </section>
+
+  <div class="brief-cols">
+    <section>
+      <h2>{{ p.t.t("current_meds") }}</h2>
+      {% if p.d.overview.current_meds.is_empty() %}<p class="brief-missing">{{ p.t.t("no_current_meds") }}</p>{% endif %}
+      <ul>{% for m in p.d.overview.current_meds %}<li><strong>{{ m.name }}</strong>{% if let Some(dz) = m.dose %} {{ dz }}{% endif %}{% if let Some(f) = m.frequency %} · {{ f }}{% endif %} <small>({{ m.started }})</small></li>{% endfor %}</ul>
+      <h2>{{ p.t.t("recent_changes") }}</h2>
+      {% if p.d.overview.recent_changes.is_empty() %}<p class="brief-missing">{{ p.t.t("no_recent_changes") }}</p>{% endif %}
+      <ul>{% for c in p.d.overview.recent_changes %}{% if loop.index <= 6 %}<li>{{ c.date_label }}: {{ c.text }}</li>{% endif %}{% endfor %}</ul>
+      {% if p.d.overview.recent_changes.len() > 6 %}<p class="brief-more">+{{ p.d.overview.recent_changes.len() - 6 }} {{ p.t.t("brief_more") }}</p>{% endif %}
+    </section>
+    <section>
+      <h2>{{ p.t.t("active_concerns") }}</h2>
+      {% if p.d.overview.concerns.is_empty() %}<p class="brief-missing">{{ p.t.t("no_active_concerns") }}</p>{% endif %}
+      <ul>{% for c in p.d.overview.concerns %}{% if loop.index <= 5 %}<li><strong>{% call lt(c.title, p.t) %}</strong> ({{ c.status }}) — {% call lt(c.concern, p.t) %}</li>{% endif %}{% endfor %}</ul>
+      {% if p.d.overview.concerns.len() > 5 %}<p class="brief-more">+{{ p.d.overview.concerns.len() - 5 }} {{ p.t.t("brief_more") }}</p>{% endif %}
+      <h2>{{ p.t.t("recent_owner_obs") }}</h2>
+      {% if p.d.overview.symptoms_30.is_empty() %}<p class="brief-missing">{{ p.t.t("no_recent_symptoms") }}</p>{% endif %}
+      <ul>{% for s in p.d.overview.symptoms_30 %}<li>{{ s.label }}: {{ s.value }}</li>{% endfor %}</ul>
+    </section>
+  </div>
+
+  <section>
+    <h2>{{ p.t.t("relevant_measurements") }}</h2>
+    {% if p.d.overview.key_labs.is_empty() %}<p class="brief-missing">{{ p.t.t("no_labs") }}</p>{% else %}
+    <table class="brief-table">
+      <thead><tr><th>{{ p.t.t("marker") }}</th><th>{{ p.t.t("reported_result") }}</th><th>{{ p.t.t("reference") }}</th><th>{{ p.t.t("flag") }}</th><th>{{ p.t.t("change") }}</th></tr></thead>
+      <tbody>{% for k in p.d.overview.key_labs %}{% if loop.index <= 8 %}<tr><td>{{ k.label }} <small>{{ k.date }}</small></td><td>{{ k.value }}</td><td>{{ k.reference }}</td><td>{{ k.flag }}</td><td>{% if let Some(c) = k.change %}{{ c }}{% else %}—{% endif %}</td></tr>{% endif %}{% endfor %}</tbody>
+    </table>
+    {% if p.d.overview.key_labs.len() > 8 %}<p class="brief-more">+{{ p.d.overview.key_labs.len() - 8 }} {{ p.t.t("brief_more") }}</p>{% endif %}
+    {% endif %}
+    {% if let Some(wc) = p.d.overview.weight_change %}<p>{{ p.t.t("weight_change") }}: {{ wc }}</p>{% endif %}
+  </section>
+
+  {% if !p.d.overview.since.is_empty() %}
+  <section>
+    <h2>{{ p.t.t("since_last") }}{% if let Some(sd) = p.d.overview.since_date %} ({{ sd }}){% endif %}</h2>
+    <ul class="brief-inline">{% for s in p.d.overview.since %}<li><strong>{{ s.label }}:</strong> {{ s.value }}</li>{% endfor %}</ul>
+  </section>
+  {% endif %}
+
+  <section>
+    <h2>{{ p.t.t("owner_questions") }}</h2>
+    {% if p.d.overview.questions.is_empty() %}<p class="brief-missing">—</p>{% endif %}
+    <ol>{% for q in p.d.overview.questions %}<li>{% call lt(q, p.t) %}</li>{% endfor %}</ol>
+  </section>
+
+  {% if !p.d.overview.missing.is_empty() %}
+  <section><h2>{{ p.t.t("missing_info") }}</h2><ul class="brief-inline">{% for m in p.d.overview.missing %}<li>{{ m }}</li>{% endfor %}</ul></section>
+  {% endif %}
+
+  <footer class="brief-foot">
+    <p>{{ p.t.t("brief_help") }} {{ p.t.t("shared_with") }} {{ grant_label }} · {{ p.t.t("expires") }} {{ expires }}.</p>
+    <p>{{ p.t.t("disclaimer") }}</p>
+  </footer>
+</article>
+{% endfor %}
+</body>
+</html>

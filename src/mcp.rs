@@ -784,6 +784,7 @@ fn tool_list() -> Value {
     if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
         tools.extend(lab_edit_tools());
         tools.extend(food_diary_tools());
+        tools.extend(crate::share_mcp::tools());
     }
     list
 }
@@ -1086,7 +1087,7 @@ fn core_tool_list() -> Value {
         {"name":"update_pet","description":"Edit a pet's profile, including its microchip number. Only specified fields change; use an empty string to clear breed, date_of_birth, or microchip_number. A microchip number is a 9–20 digit string to preserve leading zeros. Confirm changes with the owner first.","inputSchema":{"type":"object","properties":{"pet_id":{"type":"integer"},"name":{"type":"string","maxLength":80},"species":{"type":"string","maxLength":60},"breed":{"type":"string","maxLength":120},"date_of_birth":{"type":"string","description":"YYYY-MM-DD, or empty to clear."},"microchip_number":{"type":"string","maxLength":20,"description":"9–20 digits. Pass as text to preserve leading zeroes, or an empty string to clear."}},"required":["pet_id"]}},
         {"name":"delete_pet","description":"PERMANENTLY delete a pet and ALL of its records (timeline, weights, medications, blood tests, photos, passport scans, vet share links). Cannot be undone. Only when the owner explicitly asks; state what will be lost and get approval. confirm_name must exactly equal the pet's name.","inputSchema":{"type":"object","properties":{"pet_id":{"type":"integer"},"confirm_name":{"type":"string","description":"The pet's exact name, as typed confirmation."},"confirm":{"type":"boolean"}},"required":["pet_id","confirm_name","confirm"]},"annotations":{"destructiveHint":true}},
         {"name":"delete_weight","description":"Delete one mistaken weight entry. Get weight ids from get_weight_history. Only when the owner asks.","inputSchema":{"type":"object","properties":{"weight_id":{"type":"integer"}},"required":["weight_id"]},"annotations":{"destructiveHint":true}},
-        {"name":"create_vet_share","description":"Create a private, read-only link to one pet's health record for a vet or clinic. The link expires (default 14 days, max 90) and can be revoked. Returns the URL once; give it to the owner to send. Confirm the recipient and duration with the owner first.","inputSchema":{"type":"object","properties":{"pet_id":{"type":"integer"},"label":{"type":"string","maxLength":120,"description":"Who it is for, e.g. 'Dr Smith, Riverside Vets'."},"days":{"type":"integer","minimum":1,"maximum":90,"default":14},"confirm":{"type":"boolean"}},"required":["pet_id","label","confirm"]}},
+        {"name":"create_vet_share","description":"Create a private, read-only, bilingual (EN/ES) clinical dashboard link to one pet's record for a vet or clinic, e.g. to send by WhatsApp before an appointment. The vet needs no account. Optional: consultation reason, owner questions, default language, and (only with explicit owner agreement) original lab files or photos. The link expires (default 14 days, max 90) and can be revoked. Returns the URL once; give it to the owner to send. Confirm the recipient and duration with the owner first.","inputSchema":{"type":"object","properties":{"pet_id":{"type":"integer"},"label":{"type":"string","maxLength":120,"description":"Who it is for, e.g. 'Dr Smith, Riverside Vets'."},"days":{"type":"integer","minimum":1,"maximum":90,"default":14},"confirm":{"type":"boolean"},"default_language":{"type":"string","enum":["en","es"]},"notes_language":{"type":"string","enum":["en","es","mixed","unknown"]},"consultation_reason":{"type":"string","maxLength":1200},"owner_questions":{"type":"array","maxItems":12,"items":{"type":"string","maxLength":400}},"consultation_on":{"type":"string","description":"YYYY-MM-DD"},"previous_consultation_on":{"type":"string","description":"Actual date of previous consultation YYYY-MM-DD, only if known."},"share_lab_originals":{"type":"boolean","description":"Only if the owner explicitly agrees."},"share_photos":{"type":"boolean","description":"Only if the owner explicitly agrees."}},"required":["pet_id","label","confirm"]}},
         {"name":"list_vet_shares","description":"List vet share links for the household with their status (active, expired, revoked). URLs are not shown again after creation.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
         {"name":"revoke_vet_share","description":"Revoke a vet share link immediately, by share id from list_vet_shares.","inputSchema":{"type":"object","properties":{"share_id":{"type":"integer"}},"required":["share_id"]},"annotations":{"destructiveHint":true}},
         {"name":"attach_blood_test_original","description":"Attach the original photo or PDF the owner shared to an already saved blood-test report (e.g. one saved without its file). Get report_id from get_blood_test_history.","inputSchema":{"type":"object","properties":{"report_id":{"type":"integer"},"report_file":{"type":"object","description":"The attached report file.","properties":{"download_url":{"type":"string"},"file_id":{"type":"string"}}}},"required":["report_id","report_file"]},"_meta":{"openai/fileParams":["report_file"]}},
@@ -2140,6 +2141,7 @@ async fn call_tool(
             if !(1..=90).contains(&days) {
                 return Err((-32602, "days must be 1 to 90.".into()));
             }
+            let settings = crate::share_mcp::settings_from_args(&args, None)?;
             let share = db::create_share(
                 &state.db,
                 user.household_id,
@@ -2150,6 +2152,15 @@ async fn call_tool(
             )
             .await
             .map_err(internal)?;
+            crate::share_data::update_share_settings(
+                &state.db,
+                user.household_id,
+                &user.audit_actor(),
+                share.id,
+                &settings,
+            )
+            .await
+            .map_err(internal)?;
             let token = share.token.clone().unwrap_or_default();
             json!({
                 "share_id": share.id,
@@ -2157,21 +2168,40 @@ async fn call_tool(
                 "label": share.label,
                 "url": format!("{origin}/share/{token}"),
                 "expires_at": share.expires_at,
-                "note": "Read-only. This URL is shown only once. Revoke any time with revoke_vet_share."
+                "default_language": settings.default_lang,
+                "share_lab_originals": settings.share_lab_originals,
+                "share_photos": settings.share_photos,
+                "bilingual_brief_url": format!("{origin}/share/{token}/brief"),
+                "note": "Read-only, no account needed. This URL is shown only once. The vet can switch EN/ES. Update consultation details with update_vet_share; add translations of free-text notes with list_share_translations/save_share_translations. Revoke any time with revoke_vet_share."
             })
         }
         "list_vet_shares" => {
             let shares = db::list_shares(&state.db, user.household_id)
                 .await
                 .map_err(internal)?;
-            json!({"shares": shares.into_iter().map(|share| json!({
-                "share_id": share.id,
-                "pet": share.pet_name,
-                "label": share.label,
-                "status": share.status,
-                "expires_at": share.expires_at,
-                "revoked_at": share.revoked_at,
-            })).collect::<Vec<_>>()})
+            let mut items = Vec::new();
+            for share in shares {
+                let settings =
+                    crate::share_data::share_settings(&state.db, user.household_id, share.id)
+                        .await
+                        .map_err(internal)?
+                        .unwrap_or_default();
+                items.push(json!({
+                    "share_id": share.id,
+                    "pet": share.pet_name,
+                    "label": share.label,
+                    "status": share.status,
+                    "expires_at": share.expires_at,
+                    "revoked_at": share.revoked_at,
+                    "default_language": settings.default_lang,
+                    "consultation_reason": settings.consultation_reason,
+                    "owner_questions": settings.owner_questions,
+                    "previous_consultation_on": settings.previous_consultation_on,
+                    "share_lab_originals": settings.share_lab_originals,
+                    "share_photos": settings.share_photos,
+                }));
+            }
+            json!({"shares": items})
         }
         "revoke_vet_share" => {
             let share_id = integer(&args, "share_id")?;
@@ -2639,7 +2669,10 @@ async fn call_tool(
         }
         other => match call_food_tool(state, user, other, &args).await {
             Some(result) => result?,
-            None => return Err((-32601, format!("Unknown tool: {name}"))),
+            None => match crate::share_mcp::call(state, user, other, &args).await {
+                Some(result) => result?,
+                None => return Err((-32601, format!("Unknown tool: {name}"))),
+            },
         },
     };
     tool_result(value)

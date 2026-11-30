@@ -1,222 +1,384 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ t.code() }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex,nofollow,noarchive">
   <meta name="referrer" content="no-referrer">
-  <title>{{ pet.name }} · Shared veterinary record</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <title>{{ d.header.name }} · {{ t.t("vet_view_title") }}</title>
+  <link rel="stylesheet" href="/static/share.css">
+  <script src="/static/share.js" defer></script>
 </head>
-<body class="shared-page vet-view">
-<header class="shared-top">
-  <span class="brand"><img class="brand-mark" src="/static/logo.svg" alt="">Pet Health Journal</span>
-  <span class="readonly-badge">READ-ONLY VET RECORD</span>
+{%- macro lt(x) -%}
+<span class="lt">{{ x.text }}{% if x.is_translated() %} <details class="orig"><summary>{{ t.t("show_original") }}</summary><span class="orig-text">{{ x.original }}</span><small>{{ t.t(x.provenance) }}</small></details>{% elif x.is_stale() %} <small class="badge badge-stale">{{ t.t("translation_stale") }}</small>{% elif x.is_untranslated() %} <small class="badge badge-orig" title="{{ t.t("untranslated") }}">{{ t.t("original_text") }}</small>{% endif %}</span>
+{%- endmacro -%}
+{%- macro chartblock(b) -%}
+<article class="chart-card" id="{{ b.id }}">
+  <header class="chart-head">
+    <div><h3>{{ b.title }} <small class="unit">{{ b.unit }}</small></h3><p class="muted">{{ b.count }}</p></div>
+    <dl class="stat-row">
+      {% if let Some(cb_v) = b.latest %}<div><dt>{{ t.t("latest") }}</dt><dd><strong>{{ cb_v }}</strong>{% if let Some(cb_dt) = b.latest_date %}<small>{{ cb_dt }}</small>{% endif %}</dd></div>{% endif %}
+      {% if let Some(cb_c) = b.change %}<div><dt>{{ t.t("change") }}</dt><dd>{{ cb_c }}</dd></div>{% endif %}
+    </dl>
+    {% if let Some(cb_p) = b.pin %}<a class="btn btn-small{% if cb_p.active %} btn-on{% endif %}" href="{{ cb_p.href }}">{{ cb_p.label }}</a>{% endif %}
+  </header>
+  {% if !b.svg.is_empty() %}<div class="chart-wrap">{{ b.svg|safe }}</div>{% endif %}
+  {% if let Some(cb_e) = b.empty %}<p class="empty">{{ cb_e }}</p>{% endif %}
+  {% for cb_n in b.notes %}<p class="note">{{ cb_n }}</p>{% endfor %}
+  {% if !b.rows.is_empty() %}
+  <details class="table-toggle">
+    <summary>{{ t.t("table_alt") }} ({{ b.rows.len() }})</summary>
+    <div class="table-scroll"><table>
+      <caption>{{ b.title }} — {{ t.t("table_alt") }}</caption>
+      <thead><tr>{% for cb_h in b.headers %}<th scope="col">{{ cb_h }}</th>{% endfor %}{% if b.rows[0].link.is_some() %}<th scope="col">{{ t.t("source") }}</th>{% endif %}</tr></thead>
+      <tbody>{% for cb_r in b.rows %}<tr id="{{ cb_r.anchor }}" class="{{ cb_r.flag_class }}">{% for cb_cell in cb_r.cells %}<td>{{ cb_cell }}</td>{% endfor %}{% if let Some(cb_l) = cb_r.link %}<td><a href="{{ cb_l.href }}">{{ cb_l.label }}</a>{% if let Some(cb_doc) = cb_r.doc %} · <a href="{{ cb_doc.href }}" target="_blank" rel="noopener noreferrer">{{ cb_doc.label }}</a>{% endif %}</td>{% endif %}</tr>{% endfor %}</tbody>
+    </table></div>
+  </details>
+  {% endif %}
+</article>
+{%- endmacro -%}
+<body class="vs">
+<a class="skip" href="#overview">{{ t.t("skip_to_content") }}</a>
+<header class="vs-top">
+  <span class="brand"><img src="/static/logo.svg" alt="" width="22" height="22">Pet Health Journal</span>
+  <span class="ro-badge">{{ t.t("readonly_badge") }}</span>
+  <nav class="lang" aria-label="{{ t.t("language") }}">
+    <a href="{{ lang_en }}" hreflang="en" lang="en" data-keep-hash {% if !t.is_es() %}aria-current="true"{% endif %}>EN</a>
+    <a href="{{ lang_es }}" hreflang="es" lang="es" data-keep-hash {% if t.is_es() %}aria-current="true"{% endif %}>ES</a>
+  </nav>
 </header>
-<main class="shared-record vet-record">
-  <section class="pet-header">
+{% if preview %}<div class="preview-banner" role="note">{{ t.t("preview_banner") }}</div>{% endif %}
+<div class="vs-shell">
+<nav class="vs-nav" aria-label="{{ t.t("sections") }}">
+  <a href="#overview">{{ t.t("nav_overview") }}</a>
+  <a href="#trends">{{ t.t("nav_trends") }}</a>
+  <a href="#sync">{{ t.t("nav_sync") }}</a>
+  <a href="#meds">{{ t.t("nav_meds") }}</a>
+  <a href="#nutrition">{{ t.t("nav_nutrition") }}</a>
+  <a href="#cases">{{ t.t("nav_cases") }} <small>{{ d.cases.len() }}</small></a>
+  <a href="#record">{{ t.t("nav_timeline") }}</a>
+  {% if d.docs.any_shared %}<a href="#documents">{{ t.t("nav_documents") }}</a>{% endif %}
+  <a class="nav-brief" href="{{ brief_href }}">{{ t.t("nav_brief") }}</a>
+</nav>
+<main class="vs-main">
+
+<section id="overview" class="panel" aria-labelledby="pet-name">
+  <div class="pet-head">
     <div>
-      <div class="eyebrow">HEALTH HISTORY / {{ pet.species|upper }}</div>
-      <h1>{{ pet.name }}</h1>
-      <p>{{ pet.species }}{% match pet.breed %}{% when Some with (breed) %} · {{ breed }}{% when None %}{% endmatch %}</p>
+      <h1 id="pet-name">{{ d.header.name }}</h1>
+      <p class="pet-meta">{{ d.header.species }}{% if let Some(b) = d.header.breed %} · {{ b }}{% endif %} · {% if let Some(a) = d.header.age %}{{ a }}{% else %}{{ t.t("dob_unknown") }}{% endif %}</p>
     </div>
-  </section>
-  <div class="share-notice">
-    Shared with <strong>{{ grant.label }}</strong>. Owner-controlled access; expires {{ grant.expires_at }} and can be revoked at any time.
-    All dates, observations, and vet statements should be verified against clinical records.
+    <dl class="pet-facts">
+      <div><dt>{{ t.t("latest_weight") }}</dt><dd>{% if let Some(w) = d.header.latest_weight %}<strong>{{ w }}</strong>{% if let Some(wd) = d.header.latest_weight_date %} <small>{{ wd }}</small>{% endif %}{% else %}{{ t.t("no_weight") }}{% endif %}</dd></div>
+      <div><dt>{{ t.t("last_updated") }}</dt><dd>{% if let Some(u) = d.header.last_updated %}{{ u }}{% else %}—{% endif %}</dd></div>
+    </dl>
+  </div>
+  <p class="share-notice">{{ t.t("shared_with") }} <strong>{{ grant_label }}</strong> · {{ t.t("expires") }} {{ expires }} · {{ t.t("owner_controlled") }} {{ t.t("verify_note") }}</p>
+
+  <div class="ov-grid">
+    <article class="card card-reason">
+      <h2>{{ t.t("consult_reason") }}</h2>
+      {% if let Some(r) = d.overview.reason %}<p class="reason">{% call lt(r) %}</p>{% else %}<p class="empty">{{ t.t("consult_reason_missing") }}</p>{% endif %}
+      {% if let Some(a) = d.overview.appointment %}<p class="muted">{{ t.t("appointment") }}: {{ a }}</p>{% endif %}
+      {% if !d.overview.questions.is_empty() %}
+      <h3>{{ t.t("owner_questions") }}</h3>
+      <ol class="questions">{% for q in d.overview.questions %}<li>{% call lt(q) %}</li>{% endfor %}</ol>
+      {% endif %}
+    </article>
+
+    <article class="card">
+      <h2>{{ t.t("current_meds") }}</h2>
+      {% if d.overview.current_meds.is_empty() %}<p class="empty">{{ t.t("no_current_meds") }}</p>{% endif %}
+      <ul class="med-list">
+      {% for m in d.overview.current_meds %}
+        <li><span class="med-row"><a href="#{{ m.anchor }}" class="med-name">{{ m.name }}</a> <span class="ev ev-plan">{{ t.t("ev_plan") }}</span></span>
+          <span class="med-dose">{% if let Some(dz) = m.dose %}{{ dz }}{% endif %}{% if let Some(f) = m.frequency %} · {{ f }}{% endif %}{% if let Some(rt) = m.route %} · {{ rt }}{% endif %}</span>
+          <small>{{ m.started }} · {{ t.t("last_given") }}: {{ m.last_given }}</small>
+          {% if m.stale %}<small class="warn">{{ t.t("stale_hint") }}</small>{% endif %}
+        </li>
+      {% endfor %}
+      {% for m in d.overview.paused_meds %}<li class="paused"><a href="#{{ m.anchor }}" class="med-name">{{ m.name }}</a> <span class="chip chip-muted">{{ m.status }}</span></li>{% endfor %}
+      </ul>
+    </article>
+
+    <article class="card">
+      <h2>{{ t.t("active_concerns") }}</h2>
+      {% if d.overview.concerns.is_empty() %}<p class="empty">{{ t.t("no_active_concerns") }}</p>{% endif %}
+      <ul class="concerns">{% for c in d.overview.concerns %}
+        <li><a href="#{{ c.anchor }}"><strong>{% call lt(c.title) %}</strong></a> <span class="chip">{{ c.status }}</span>
+          <small>{% call lt(c.concern) %}</small>
+          <small class="muted">{% if let Some(u) = c.last_update %}{{ t.t("last") }}: {{ u }} · {% endif %}{{ c.hypotheses }} {{ t.t("hypotheses") }} · {{ c.open_questions }} {{ t.t("open_questions") }}</small></li>
+      {% endfor %}</ul>
+    </article>
+
+    <article class="card">
+      <h2>{{ t.t("recent_changes") }}</h2>
+      {% if d.overview.recent_changes.is_empty() %}<p class="empty">{{ t.t("no_recent_changes") }}</p>{% endif %}
+      <ul class="changes">{% for c in d.overview.recent_changes %}
+        <li><time>{{ c.date_label }}</time> <a href="#{{ c.anchor }}">{{ c.text }}</a>{% if let Some(z) = c.zoom_href %} · <a class="small-link" href="{{ z }}">{{ t.t("zoom_around") }}</a>{% endif %}</li>
+      {% endfor %}</ul>
+    </article>
+
+    <article class="card card-wide">
+      <h2>{{ t.t("key_labs") }} <span class="ev ev-lab">{{ t.t("ev_lab") }}</span></h2>
+      {% if d.overview.key_labs.is_empty() %}<p class="empty">{{ t.t("no_labs") }}</p>{% else %}
+      <div class="table-scroll"><table class="key-labs">
+        <thead><tr><th scope="col">{{ t.t("marker") }}</th><th scope="col">{{ t.t("reported_result") }}</th><th scope="col">{{ t.t("reference") }}</th><th scope="col">{{ t.t("flag") }}</th><th scope="col">{{ t.t("change") }}</th></tr></thead>
+        <tbody>{% for k in d.overview.key_labs %}<tr class="{{ k.flag_class }}"><th scope="row"><a href="{{ k.href }}">{{ k.label }}</a><small>{{ k.date }}</small></th><td><strong>{{ k.value }}</strong></td><td>{{ k.reference }}</td><td>{{ k.flag }}</td><td>{% if let Some(c) = k.change %}{{ c }}{% else %}—{% endif %}</td></tr>{% endfor %}</tbody>
+      </table></div>
+      {% endif %}
+      {% if let Some(w) = d.overview.weight_latest %}<p class="weight-line"><strong>{{ t.t("latest_weight") }}:</strong> <a href="#weight-chart">{{ w }}</a>{% if let Some(wd) = d.overview.weight_date %} ({{ wd }}){% endif %}{% if let Some(wc) = d.overview.weight_change %} · {{ t.t("change") }} {{ wc }}{% endif %}</p>{% endif %}
+    </article>
+
+    <article class="card">
+      <h2>{{ t.t("recent_owner_obs") }} <span class="ev ev-owner">{{ t.t("ev_owner") }}</span></h2>
+      {% if d.overview.symptoms_30.is_empty() %}<p class="empty">{{ t.t("no_recent_symptoms") }}</p>{% endif %}
+      <ul class="counts">{% for s in d.overview.symptoms_30 %}<li><a href="{{ s.href }}">{{ s.label }}</a> <span>{{ s.value }}</span></li>{% endfor %}</ul>
+      <p class="note">{{ t.t("symptom_help") }}</p>
+    </article>
+
+    <article class="card">
+      <h2>{{ t.t("since_last") }}{% if let Some(sd) = d.overview.since_date %} <small>({{ sd }})</small>{% endif %}</h2>
+      {% if d.overview.since.is_empty() %}<p class="empty">{{ t.t("since_last_unset") }}</p>{% endif %}
+      <dl class="kv">{% for s in d.overview.since %}<div><dt><a href="{{ s.href }}">{{ s.label }}</a></dt><dd>{{ s.value }}</dd></div>{% endfor %}</dl>
+    </article>
+
+    {% if !d.overview.missing.is_empty() %}
+    <article class="card card-missing">
+      <h2>{{ t.t("missing_info") }} <span class="ev ev-missing">{{ t.t("ev_missing") }}</span></h2>
+      <ul>{% for m in d.overview.missing %}<li>{{ m }}</li>{% endfor %}</ul>
+    </article>
+    {% endif %}
+  </div>
+  <details class="legend">
+    <summary>{{ t.t("evidence_key") }}</summary>
+    <ul>
+      <li><span class="ev ev-lab">{{ t.t("ev_lab") }}</span></li>
+      <li><span class="ev ev-plan">{{ t.t("ev_plan") }}</span></li>
+      <li><span class="ev ev-owner">{{ t.t("ev_owner") }}</span></li>
+      <li><span class="ev ev-relayed">{{ t.t("ev_relayed") }}</span></li>
+      <li><span class="ev ev-hyp">{{ t.t("ev_hypothesis") }}</span></li>
+      <li><span class="ev ev-missing">{{ t.t("ev_missing") }}</span></li>
+    </ul>
+    <p class="note">{{ t.t("notes_language_note") }}</p>
+  </details>
+</section>
+
+<section id="trends" class="panel">
+  <h2 class="section-title">{{ t.t("trends") }}</h2>
+  <p class="help">{{ t.t("trends_help") }}</p>
+  <div class="range-bar" role="group" aria-label="{{ t.t("range") }}">
+    {% for r in d.trends.ranges %}<a class="seg{% if r.active %} seg-on{% endif %}" href="{{ r.href }}" {% if r.active %}aria-current="true"{% endif %}>{{ r.label }}</a>{% endfor %}
+    <details class="custom-range"{% if d.trends.custom_active %} open{% endif %}>
+      <summary class="seg{% if d.trends.custom_active %} seg-on{% endif %}">{{ t.t("r_custom") }}</summary>
+      <form method="get" action="{{ base }}#trends" class="range-form">
+        <input type="hidden" name="lang" value="{{ t.code() }}">
+        <input type="hidden" name="range" value="custom">
+        {% if !view_marker.is_empty() %}<input type="hidden" name="marker" value="{{ view_marker }}">{% endif %}
+        {% if !view_pins.is_empty() %}<input type="hidden" name="pin" value="{{ view_pins }}">{% endif %}
+        <label>{{ t.t("from") }} <input type="date" name="from" value="{{ d.trends.from_value }}" required></label>
+        <label>{{ t.t("to") }} <input type="date" name="to" value="{{ d.trends.to_value }}" required></label>
+        <button class="btn" type="submit">{{ t.t("apply") }}</button>
+      </form>
+    </details>
+    <span class="window">{{ t.t("showing_range") }}: <strong>{{ d.trends.window }}</strong></span>
   </div>
 
-  <nav class="vet-jump-nav" aria-label="Veterinary record sections">
-    <a href="#investigations">Investigations <small>{{ cases.len() }}</small></a>
-    <a href="#clinical-timeline">Timeline <small>{{ timeline.len() }}</small></a>
-    <a href="#nutrition">Nutrition <small>{{ nutrition.window_30d.total_entries }}</small></a>
-    <a href="#blood-markers">Blood markers <small>{{ charts.len() }}</small></a>
-    <a href="#prescriptions">Prescriptions</a>
-  </nav>
+  {% call chartblock(d.trends.weight) %}
 
-  <section class="vet-panel" id="investigations">
-    <div class="section-head">
-      <div><span class="eyebrow">PROBLEM-ORIENTED RECORD</span><h2>Clinical investigations</h2></div>
+  <div class="marker-explorer">
+    <h3>{{ t.t("marker") }}</h3>
+    {% if !d.trends.has_labs %}<p class="empty">{{ t.t("no_labs") }}</p>{% else %}
+    {% if !d.trends.quick.is_empty() %}
+    <div class="quick" aria-label="{{ t.t("quick_markers") }}">
+      {% for q in d.trends.quick %}<a class="chip-link{% if q.active %} chip-on{% endif %}" href="{{ q.href }}" {% if q.active %}aria-current="true"{% endif %}>{{ q.label }} <small>{{ q.extra }}</small></a>{% endfor %}
     </div>
-    <p class="vet-help">Ongoing concerns, possible explanations and questions. Hypotheses are not diagnoses. Veterinary assessments are relayed by the owner, not independently verified.</p>
-    {% if cases.is_empty() %}<p class="vet-empty">No investigations have been recorded.</p>{% endif %}
-    {% for case in cases %}
-    <details class="vet-detail">
-      <summary>
-        <span class="vet-detail-main"><strong>{{ case.investigation.title }}</strong><small>{{ case.investigation.presenting_concern }}</small></span>
-        <span class="vet-chip">{{ case.investigation.status }}</span>
-        <span class="vet-chevron" aria-hidden="true">⌄</span>
-      </summary>
-      <div class="vet-detail-body">
-        <h3>Questions and differential considerations</h3>
-        {% if case.hypotheses.is_empty() %}<p>No possibilities recorded yet.</p>{% endif %}
-        {% for hypothesis in case.hypotheses %}
-        <div class="vet-hypothesis"><div><strong>{{ hypothesis.label }}</strong> <span class="vet-chip">{{ hypothesis.status }}</span></div>
-          {% match hypothesis.rationale %}{% when Some with (rationale) %}<p>{{ rationale }}</p>{% when None %}{% endmatch %}
-          <small>{% if hypothesis.reported_by == "owner_relayed_vet" %}Owner relaying a veterinary assessment{% else %}Owner question — unverified{% endif %}</small>
-        </div>{% endfor %}
-        <h3>Case updates in timeline</h3>
-        {% if case.updates.is_empty() %}<p>No case updates recorded.</p>{% endif %}
-        <div class="vet-case-links">
-          {% for update in case.updates %}
-          <a href="#case-{{ case.investigation.id }}-update-{{ update.id }}">{{ update.kind }} · {% match update.observed_on %}{% when Some with (date) %}{{ date }}{% when None %}date unknown{% endmatch %}</a>
-          {% endfor %}
+    {% endif %}
+    <details class="marker-picker">
+      <summary>{{ t.t("search_markers") }}</summary>
+      <label class="search"><span class="sr-only">{{ t.t("search_markers") }}</span><input type="search" id="marker-search" placeholder="{{ t.t("search_markers") }}" autocomplete="off"></label>
+      <div class="marker-groups">
+      {% for g in d.trends.groups %}
+        <div class="marker-group"><h4>{{ g.label }}</h4>
+          <ul>{% for m in g.markers %}<li data-search="{{ m.extra }}"><a href="{{ m.href }}" {% if m.active %}aria-current="true" class="on"{% endif %}>{{ m.label }}</a></li>{% endfor %}</ul>
         </div>
+      {% endfor %}
       </div>
     </details>
-    {% endfor %}
-  </section>
+    {% if let Some(sel) = d.trends.selected %}
+    <p class="note">{{ t.t("tap_points") }}</p>
+    {% call chartblock(sel) %}
+    {% endif %}
+    {% endif %}
+  </div>
 
-  <section class="vet-panel" id="clinical-timeline">
-    <div class="section-head">
-      <div><span class="eyebrow">CHRONOLOGICAL HISTORY</span><h2>Health timeline</h2></div>
-      <span class="vet-muted">Click an entry for details</span>
-    </div>
-    <p class="vet-help">One timeline of symptoms, medications given, weight readings, lab reports and investigation notes. This view includes up to {{ timeline_limit }} recent health records plus the recorded investigation updates. Missing observation dates use their recorded date and are explicitly labelled.</p>
-    {% if timeline.is_empty() %}<p class="vet-empty">No health history has been recorded yet.</p>{% endif %}
-    <div class="vet-timeline">
-      {% for entry in timeline %}
-      <details class="vet-timeline-entry" id="{{ entry.anchor }}">
-        <summary>
-          <span class="vet-time-rail" aria-hidden="true"><span></span></span>
-          <span class="vet-entry-heading">
-            <span class="vet-entry-meta"><span class="vet-chip">{{ entry.kind }}</span><time>{{ entry.date_label }}</time></span>
-            <strong>{{ entry.title }}</strong>
-            <small>{{ entry.date_note }}</small>
-          </span>
-          <span class="vet-chevron" aria-hidden="true">⌄</span>
-        </summary>
-        <div class="vet-timeline-detail">
-          {% if !entry.original_words.is_empty() %}<blockquote>“{{ entry.original_words }}”</blockquote>{% endif %}
-          {% if !entry.facts.is_empty() %}
-          <dl class="vet-facts">
-            {% for item in entry.facts %}<div><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div>{% endfor %}
-          </dl>
-          {% endif %}
-          <p class="vet-source">Source: {{ entry.provenance }}</p>
-        </div>
-      </details>
-      {% endfor %}
-    </div>
-  </section>
+  <div id="compare" class="compare">
+    <h3>{{ t.t("compare_markers") }}</h3>
+    <p class="help">{{ t.t("compare_help") }} {{ t.t("pinned_note") }}</p>
+    <div class="multiples">{% for p in d.trends.pinned %}{% call chartblock(p) %}{% endfor %}</div>
+  </div>
 
-  <section class="vet-panel" id="nutrition">
-    <div class="section-head">
-      <div><span class="eyebrow">LONGITUDINAL NUTRITION</span><h2>Food &amp; appetite summary (30 days)</h2></div>
-    </div>
-    <p class="vet-help">{{ nutrition.clinical_note }}</p>
-    {% if nutrition.window_30d.total_entries == 0 %}
-    <p class="vet-empty">No feeding diary entries recorded in the last 30 days. Unlogged days are not interpreted as fasting.</p>
-    {% else %}
-    <dl class="vet-facts">
-      <div><dt>7-day coverage</dt><dd>{{ nutrition.window_7d.days_with_entries }} of 7 days logged · {% match nutrition.window_7d.avg_kcal_per_computable_day %}{% when Some with (v) %}{{ v }} kcal/logged day avg{% when None %}kcal unavailable{% endmatch %} · {{ nutrition.window_7d.refused_entries }} refusal(s)</dd></div>
-      <div><dt>30-day coverage</dt><dd>{{ nutrition.window_30d.days_with_entries }} of 30 days logged ({{ nutrition.window_30d.days_with_complete_kcal }} complete, {{ nutrition.window_30d.days_with_partial_kcal }} partial subtotal, {{ nutrition.window_30d.days_with_no_entries }} unlogged) · {% match nutrition.window_30d.avg_kcal_per_computable_day %}{% when Some with (v) %}{{ v }} kcal/logged day avg{% when None %}kcal unavailable{% endmatch %}</dd></div>
-      <div><dt>Recorded nutrient averages (logged days with data)</dt><dd>Protein: {% match nutrition.window_30d.avg_protein_g_per_logged_day %}{% when Some with (v) %}{{ v }} g{% when None %}—{% endmatch %} · Fat: {% match nutrition.window_30d.avg_fat_g_per_logged_day %}{% when Some with (v) %}{{ v }} g{% when None %}—{% endmatch %} · Phosphorus: {% match nutrition.window_30d.avg_phosphorus_mg_per_logged_day %}{% when Some with (v) %}{{ v }} mg{% when None %}—{% endmatch %} · Sodium: {% match nutrition.window_30d.avg_sodium_mg_per_logged_day %}{% when Some with (v) %}{{ v }} mg{% when None %}—{% endmatch %}</dd></div>
-      {% match nutrition.active_target %}{% when Some with (t) %}<div><dt>Owner/vet-entered target</dt><dd>{% match t.kcal_range_label() %}{% when Some with (lbl) %}{{ lbl }} · {% when None %}{% endmatch %}{{ t.source_note }} ({% if t.source == "owner_relayed_vet" %}owner-relayed vet target{% else %}owner-entered{% endif %})</dd></div>{% when None %}{% endmatch %}
+  {% if has_vitals_or_symptoms %}
+  <h3>{{ t.t("vitals") }}</h3>
+  {% if d.trends.vitals.is_empty() %}<p class="empty">{{ t.t("no_vitals") }}</p>{% endif %}
+  <div class="multiples">{% for v in d.trends.vitals %}{% call chartblock(v) %}{% endfor %}</div>
+  {% if !d.trends.symptom_rows.is_empty() %}
+  <h3>{{ t.t("symptoms") }}</h3>
+  <p class="note">{{ t.t("symptom_help") }}</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th scope="col">{{ t.t("symptom") }}</th><th scope="col">{{ t.t("events") }}</th><th scope="col">{{ t.t("occurrences") }}</th><th scope="col">{{ t.t("first") }}</th><th scope="col">{{ t.t("last") }}</th></tr></thead>
+    <tbody>{% for r in d.trends.symptom_rows %}<tr>{% for c in r %}<td>{{ c }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+  {% else %}
+  <p class="empty">{{ t.t("no_vitals") }}</p>
+  {% endif %}
+</section>
+
+<section id="sync" class="panel">
+  <h2 class="section-title">{{ t.t("sync") }}</h2>
+  <p class="help">{{ t.t("sync_help") }} <strong>{{ d.trends.window }}</strong></p>
+  <div class="sync-scroll" tabindex="0" role="region" aria-label="{{ t.t("sync") }}">{{ d.sync.svg|safe }}</div>
+  <p class="note">{{ t.t("sync_legend") }}</p>
+  {% if !d.sync.changes.is_empty() %}
+  <h3>{{ t.t("treatment_changes") }}</h3>
+  <ol class="changes">{% for c in d.sync.changes %}<li><time>{{ c.date_label }}</time> <a href="#{{ c.anchor }}">{{ c.text }}</a>{% if let Some(z) = c.zoom_href %} · <a class="small-link" href="{{ z }}">{{ t.t("zoom_around") }}</a>{% endif %}</li>{% endfor %}</ol>
+  {% endif %}
+  {% if !d.sync.undated.is_empty() %}
+  <details><summary>{{ t.t("undated_items") }} ({{ d.sync.undated.len() }})</summary><ul>{% for u in d.sync.undated %}<li>{{ u }}</li>{% endfor %}</ul></details>
+  {% endif %}
+</section>
+
+<section id="meds" class="panel">
+  <h2 class="section-title">{{ t.t("med_history") }}</h2>
+  <p class="help">{{ t.t("med_history_help") }}</p>
+  {% if d.meds.history.is_empty() %}<p class="empty">{{ t.t("no_med_history") }}</p>{% endif %}
+  {% for m in d.meds.history %}
+  <details class="row-detail" id="{{ m.anchor }}">
+    <summary><span class="row-main"><strong>{{ m.name }}</strong><small>{{ m.status }} · {{ m.started }}{% if let Some(e) = m.ended %} · {{ t.t("ended") }}: {{ e }}{% endif %}</small></span><span class="row-dose">{% if let Some(dz) = m.dose %}{{ dz }}{% endif %}{% if let Some(f) = m.frequency %} · {{ f }}{% endif %}</span></summary>
+    <dl class="kv">
+      {% if let Some(ing) = m.ingredient %}<div><dt>{{ t.t("ingredient") }}</dt><dd>{{ ing }}</dd></div>{% endif %}
+      {% if let Some(rt) = m.route %}<div><dt>{{ t.t("route") }}</dt><dd>{{ rt }}</dd></div>{% endif %}
+      <div><dt>{{ t.t("last_given") }}</dt><dd>{{ m.last_given }}</dd></div>
+      {% if let Some(a) = m.adherence %}<div><dt>{{ t.t("adherence_30") }}</dt><dd>{{ a }}</dd></div>{% endif %}
+      {% if let Some(ins) = m.instructions %}<div><dt>{{ t.t("instructions") }}</dt><dd>{% call lt(ins) %}</dd></div>{% endif %}
+      {% if let Some(w) = m.wording %}<div><dt>{{ t.t("owner_wording") }}</dt><dd>{% call lt(w) %}</dd></div>{% endif %}
     </dl>
-    {% if nutrition_chart.has_data %}
-    <svg class="vet-chart" viewBox="0 0 600 218" role="img" aria-label="Weight versus recorded daily calories over 30 days" xmlns="http://www.w3.org/2000/svg">
-      <line x1="48" y1="24" x2="48" y2="172" stroke="currentColor" opacity=".3"/>
-      <line x1="48" y1="172" x2="552" y2="172" stroke="currentColor" opacity=".3"/>
-      {% if !nutrition_chart.kcal_max_label.is_empty() %}<text x="44" y="28" text-anchor="end" fill="currentColor" font-size="11">{{ nutrition_chart.kcal_max_label }}</text>{% endif %}
-      {% if !nutrition_chart.weight_max_label.is_empty() %}<text x="556" y="28" text-anchor="start" fill="#55aef3" font-size="11">{{ nutrition_chart.weight_max_label }}</text><text x="556" y="172" text-anchor="start" fill="#55aef3" font-size="11">{{ nutrition_chart.weight_min_label }}</text>{% endif %}
-      {% match nutrition_chart.target_min_y %}{% when Some with (ty) %}<line x1="48" y1="{{ ty }}" x2="552" y2="{{ ty }}" stroke="#ffcd4a" opacity=".45" stroke-dasharray="4 4"/>{% when None %}{% endmatch %}
-      {% match nutrition_chart.target_max_y %}{% when Some with (ty) %}<line x1="48" y1="{{ ty }}" x2="552" y2="{{ ty }}" stroke="#ffcd4a" opacity=".45" stroke-dasharray="4 4"/>{% when None %}{% endmatch %}
-      {% for bar in nutrition_chart.bars %}
-      <rect x="{{ bar.x }}" y="{{ bar.y }}" width="{{ bar.width }}" height="{{ bar.height }}" rx="2" {% if bar.is_partial %}fill="rgba(255,205,74,0.28)" stroke="#ffcd4a" stroke-width="1.2"{% else %}fill="#42b983"{% endif %}><title>{{ bar.tooltip }}</title></rect>
-      {% endfor %}
-      {% if nutrition_chart.show_weight_line %}<polyline points="{{ nutrition_chart.weight_line }}" fill="none" stroke="#55aef3" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>{% endif %}
-      {% for wp in nutrition_chart.weight_points %}
-      <circle cx="{{ wp.x }}" cy="{{ wp.y }}" r="4.5" fill="#55aef3" stroke="#0b2940" stroke-width="1.5"><title>{{ wp.tooltip }}</title></circle>
-      {% endfor %}
-      <text x="48" y="198" text-anchor="start" fill="currentColor" font-size="11">{{ nutrition_chart.start_label }}</text>
-      <text x="552" y="198" text-anchor="end" fill="currentColor" font-size="11">{{ nutrition_chart.end_label }}</text>
-    </svg>
-    <p class="vet-muted">Green bars = complete logged kcal; amber outlined bars = partial subtotal (some items lacked nutrition/quantity); blank days = no entries logged (not fasting); blue line = recorded body weight.</p>
-    {% endif %}
-    {% if !nutrition.food_acceptance.is_empty() %}
-    <div class="vet-table-scroll"><table class="vet-marker-table">
-      <caption>Foods offered in the last 30 days and acceptance/refusal counts</caption>
-      <thead><tr><th scope="col">Food</th><th scope="col">Offered</th><th scope="col">Ate all</th><th scope="col">Partial</th><th scope="col">Refused</th><th scope="col">Unknown qty</th><th scope="col">Acceptance</th></tr></thead>
-      <tbody>{% for item in nutrition.food_acceptance %}
-      <tr><td>{{ item.food_name }}</td><td>{{ item.times_offered }}</td><td>{{ item.consumed_all }}</td><td>{{ item.consumed_partial }}</td><td>{{ item.refused }}</td><td>{{ item.consumed_unknown_amount }}</td><td>{% match item.acceptance_rate_pct %}{% when Some with (pct) %}{{ pct }}%{% when None %}—{% endmatch %}</td></tr>
-      {% endfor %}</tbody>
-    </table></div>
-    {% endif %}
-    {% endif %}
-  </section>
+    {% if m.stale %}<p class="warn">{{ t.t("stale_hint") }}</p>{% endif %}
+    {% if let Some(rec) = m.recorded %}<p class="src">{{ t.t("ev_plan") }} · {{ t.t("rx_recorded") }} {{ rec }}</p>{% endif %}
+  </details>
+  {% endfor %}
+  <h3>{{ t.t("administrations") }} <small>({{ d.meds.administrations_total }})</small></h3>
+  {% if d.meds.administrations.is_empty() %}<p class="empty">{{ t.t("no_admin") }}</p>{% else %}
+  <div class="table-scroll"><table>
+    <thead><tr><th scope="col">{{ t.t("date") }}</th><th scope="col">{{ t.t("medication") }}</th><th scope="col">{{ t.t("dose") }}</th><th scope="col">{{ t.t("status") }}</th></tr></thead>
+    <tbody>{% for a in d.meds.administrations %}<tr><td><a href="{{ a[4] }}">{{ a[0] }}</a></td><td>{{ a[1] }}</td><td>{{ a[2] }}</td><td>{{ a[3] }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+</section>
 
-  <section class="vet-panel" id="blood-markers">
-    <div class="section-head">
-      <div><span class="eyebrow">LABORATORY HISTORY</span><h2>Blood-marker trends</h2></div>
+<section id="nutrition" class="panel">
+  <h2 class="section-title">{{ t.t("nutrition") }}</h2>
+  <p class="help">{{ t.t("nutrition_help") }}</p>
+  {% if d.nutrition.capped %}<p class="note">{{ t.t("nutrition_capped") }}</p>{% endif %}
+  {% if !d.nutrition.has_entries %}<p class="empty">{{ t.t("no_food") }}</p>{% else %}
+  <dl class="kv kv-grid">
+    <div><dt>{{ t.t("days_logged") }}</dt><dd>{{ d.nutrition.coverage }}</dd></div>
+    <div><dt>{{ t.t("avg_kcal") }}</dt><dd>{{ d.nutrition.avg_kcal }}</dd></div>
+    <div><dt>{{ t.t("verified_kcal") }} / {{ t.t("estimated_kcal") }}</dt><dd>{{ d.nutrition.verified }} / {{ d.nutrition.estimated }}</dd></div>
+    <div><dt>{{ t.t("target") }}</dt><dd>{% if let Some(tg) = d.nutrition.target %}{{ tg }}{% else %}{{ t.t("no_target") }}{% endif %}</dd></div>
+  </dl>
+  {% if !d.nutrition.svg.is_empty() %}<div class="chart-card"><h3>{{ t.t("daily_kcal_table") }}</h3><div class="chart-wrap">{{ d.nutrition.svg|safe }}</div><p class="note">{{ t.t("sync_legend") }}</p></div>{% endif %}
+  {% if !d.nutrition.appetite.is_empty() %}
+  <h3>{{ t.t("appetite_obs") }}</h3>
+  <ul class="counts">{% for a in d.nutrition.appetite %}<li>{{ a.label }} <span>{{ a.value }}</span></li>{% endfor %}</ul>
+  {% endif %}
+  {% if !d.nutrition.acceptance.is_empty() %}
+  <h3>{{ t.t("acceptance") }}</h3>
+  <div class="table-scroll"><table>
+    <thead><tr><th scope="col">{{ t.t("food") }}</th><th scope="col">{{ t.t("offered") }}</th><th scope="col">{{ t.t("ate_all") }}</th><th scope="col">{{ t.t("ate_part") }}</th><th scope="col">{{ t.t("refused") }}</th><th scope="col">{{ t.t("unknown_qty") }}</th><th scope="col">{{ t.t("accept_rate") }}</th></tr></thead>
+    <tbody>{% for r in d.nutrition.acceptance %}<tr>{% for c in r %}<td>{{ c }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+  <details class="table-toggle"><summary>{{ t.t("daily_kcal_table") }} ({{ d.nutrition.days.len() }})</summary>
+    <div class="table-scroll"><table>
+      <thead><tr><th scope="col">{{ t.t("date") }}</th><th scope="col">{{ t.t("kcal") }}</th><th scope="col">{{ t.t("verified_kcal") }}</th><th scope="col">{{ t.t("coverage") }}</th></tr></thead>
+      <tbody>{% for r in d.nutrition.days %}<tr id="{{ r.anchor }}">{% for c in r.cells %}<td>{{ c }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+    </table></div>
+  </details>
+  {% endif %}
+</section>
+
+<section id="cases" class="panel">
+  <h2 class="section-title">{{ t.t("cases") }}</h2>
+  <p class="help">{{ t.t("cases_help") }}</p>
+  {% if d.cases.is_empty() %}<p class="empty">{{ t.t("no_active_concerns") }}</p>{% endif %}
+  {% for c in d.cases %}
+  <details class="case" id="{{ c.anchor }}"{% if c.open %} open{% endif %}>
+    <summary><span class="row-main"><strong>{% call lt(c.title) %}</strong><small>{{ t.t("presenting") }}: {% call lt(c.concern) %}</small></span><span class="chip">{{ c.status }}</span><small class="muted">{{ c.update_count }} {{ t.t("updates") }}</small></summary>
+    <div class="case-body">
+      {% if let Some(h) = c.sync_href %}<p><a class="btn btn-small" href="{{ h }}">{{ t.t("view_in_sync") }}</a></p>{% endif %}
+      <h3>{{ t.t("hypotheses") }} <span class="ev ev-hyp">{{ t.t("ev_hypothesis") }}</span></h3>
+      {% if c.hypotheses.is_empty() %}<p class="empty">{{ t.t("no_hypotheses") }}</p>{% endif %}
+      <ul class="hyps">{% for h in c.hypotheses %}<li><strong>{% call lt(h.label) %}</strong> <span class="chip {{ h.status_class }}">{{ h.status }}</span>{% if let Some(rn) = h.rationale %}<p>{% call lt(rn) %}</p>{% endif %}<small>{{ h.by }}</small></li>{% endfor %}</ul>
+      {% if c.groups.is_empty() %}<p class="empty">{{ t.t("no_updates") }}</p>{% endif %}
+      {% for g in c.groups %}
+      <h3>{{ g.label }}</h3>
+      <ul class="updates">{% for u in g.items %}
+        <li id="{{ u.anchor }}-card"><time{% if !u.dated %} class="undated"{% endif %}>{{ u.date }}</time> {% call lt(u.text) %} <small class="src">{{ u.source }}</small>
+          {% if !u.links.is_empty() %}<span class="links">{% for l in u.links %}<a class="small-link" href="{{ l.href }}">{{ l.label }}</a>{% endfor %}<a class="small-link" href="#{{ u.anchor }}">{{ t.t("open_evidence") }}</a></span>{% else %}<span class="links"><a class="small-link" href="#{{ u.anchor }}">{{ t.t("open_evidence") }}</a></span>{% endif %}
+        </li>{% endfor %}</ul>
+      {% endfor %}
     </div>
-    <p class="vet-help">Each marker is plotted independently. Where the stored analyte and units are recognized, the values use a common unit for comparison. Unknown or incompatible units stay in separate series. Hover or focus on points for details, or read the accessible values table beneath each chart.</p>
-    <p class="vet-help">Original lab values, reference ranges and flags appear below each chart. Reference ranges can vary by lab and are <strong>not</strong> pooled into one universal normal range. A change does not establish a diagnosis.</p>
-    {% if charts.is_empty() %}<p class="vet-empty">No blood-test markers have been recorded.</p>{% else %}
-    <nav class="vet-marker-index" aria-label="Jump to blood marker">
-      {% for chart in charts %}<a href="#marker-{{ loop.index }}">{{ chart.label }} <small>{{ chart.observations.len() }}</small></a>{% endfor %}
-    </nav>
-    {% for chart in charts %}
-    <details class="vet-marker" id="marker-{{ loop.index }}">
-      <summary>
-        <span><strong>{{ chart.label }}</strong><small>{{ chart.unit }} · {{ chart.observations.len() }} recorded value(s)</small></span>
-        <span class="vet-chevron" aria-hidden="true">⌄</span>
-      </summary>
-      <div class="vet-marker-content">
-        {% if chart.chart_points.is_empty() %}
-        <p class="vet-muted">No reliable date-and-numeric-value pair available to chart. Results are listed below.</p>
-        {% else %}
-        <svg class="vet-chart" viewBox="0 0 600 218" role="img" aria-label="{{ chart.label }} trend in {{ chart.unit }}; data values listed in table below" xmlns="http://www.w3.org/2000/svg">
-          <line x1="44" y1="34" x2="44" y2="170" stroke="currentColor" opacity=".3"/>
-          <line x1="44" y1="170" x2="556" y2="170" stroke="currentColor" opacity=".3"/>
-          <line x1="44" y1="102" x2="556" y2="102" stroke="currentColor" opacity=".14" stroke-dasharray="4 5"/>
-          <text x="40" y="36" text-anchor="end" fill="currentColor" font-size="12">{{ chart.max_label }}</text>
-          <text x="40" y="173" text-anchor="end" fill="currentColor" font-size="12">{{ chart.min_label }}</text>
-          {% if chart.show_line %}<polyline points="{{ chart.line }}" fill="none" stroke="#7cc8b0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>{% endif %}
-          {% for point in chart.chart_points %}
-          <circle cx="{{ point.x }}" cy="{{ point.y }}" r="6" fill="#8ae4bf" stroke="#162f28" stroke-width="2">
-            <title>{{ point.tooltip }}</title>
-          </circle>{% endfor %}
-          <text x="44" y="200" text-anchor="start" fill="currentColor" font-size="12">{{ chart.start_label }}</text>
-          <text x="556" y="200" text-anchor="end" fill="currentColor" font-size="12">{{ chart.end_label }}</text>
-        </svg>
-        {% endif %}
-        <div class="vet-table-scroll"><table class="vet-marker-table">
-          <caption>Reported {{ chart.label }} measurements and the reference range supplied with each lab result</caption>
-          <thead><tr><th scope="col">Test date</th><th scope="col">Reported name</th><th scope="col">Reported result</th><th scope="col">Reference range</th><th scope="col">Lab flag</th><th scope="col">Record</th></tr></thead>
-          <tbody>{% for point in chart.observations %}
-          <tr><td>{{ point.test_date }}</td><td>{{ point.printed_name }}</td><td>{{ point.printed_value }} {{ point.printed_unit }}</td><td>{{ point.reference_range }}</td><td>{{ point.flag }}</td><td><a href="#lab-{{ point.report_id }}">Lab report</a></td></tr>
-          {% endfor %}</tbody>
-        </table></div>
+  </details>
+  {% endfor %}
+</section>
+
+<section id="record" class="panel">
+  <h2 class="section-title">{{ t.t("record") }}</h2>
+  <p class="help">{{ t.t("record_help") }} <strong>{{ d.trends.window }}</strong></p>
+  <nav class="filters" aria-label="{{ t.t("filter") }}">{% for f in record_filters %}<a class="seg{% if f.active %} seg-on{% endif %}" href="{{ f.href }}" {% if f.active %}aria-current="true"{% endif %}>{{ f.label }}</a>{% endfor %}</nav>
+  <p class="muted">{{ records_summary }}</p>
+  {% if records.is_empty() %}<p class="empty">{{ t.t("no_records") }}</p>{% endif %}
+  <div class="records">
+  {% for e in records %}
+    <details class="rec rec-{{ e.group }}" id="{{ e.anchor }}">
+      <summary><span class="rec-meta"><span class="chip">{{ e.kind }}</span><time>{{ e.date_label }}</time></span><strong>{{ e.title.text }}</strong><small>{{ e.date_note }}</small></summary>
+      <div class="rec-body">
+        {% if !e.original_words.is_empty() %}<blockquote>{% call lt(e.original_words) %}</blockquote>{% endif %}
+        {% if !e.facts.is_empty() %}<dl class="kv">{% for f in e.facts %}<div><dt>{{ f.label }}</dt><dd>{{ f.value }}</dd></div>{% endfor %}</dl>{% endif %}
+        <p class="src">{{ t.t("source") }}: {{ e.provenance }}</p>
       </div>
     </details>
-    {% endfor %}
-    {% endif %}
-  </section>
+  {% endfor %}
+  </div>
+  <nav class="pager" aria-label="{{ t.t("record") }}">
+    {% if let Some(h) = newer_href %}<a class="btn" href="{{ h }}">← {{ t.t("newer") }}</a>{% endif %}
+    {% if let Some(h) = older_href %}<a class="btn" href="{{ h }}">{{ t.t("older") }} →</a>{% endif %}
+  </nav>
+</section>
 
-  <section class="vet-panel" id="prescriptions">
-    <div class="section-head"><div><span class="eyebrow">TREATMENT CONTEXT</span><h2>Prescription history</h2></div></div>
-    <p class="vet-help">Prescribed medication plans are separate from individual doses recorded in the timeline. This page does not recommend any medication changes.</p>
-    {% if prescriptions.is_empty() %}<p class="vet-empty">No prescriptions recorded.</p>{% endif %}
-    {% for med in prescriptions %}
-    <details class="vet-detail">
-      <summary><span class="vet-detail-main"><strong>{{ med.name }}</strong><small>{{ med.status }}{% match med.started_on %}{% when Some with (date) %} · Started {{ date }}{% when None %} · Start unknown{% endmatch %}</small></span><span class="vet-chevron" aria-hidden="true">⌄</span></summary>
-      <div class="vet-detail-body">
-        <dl class="vet-facts">
-          {% match med.active_ingredient %}{% when Some with (ingredient) %}<div><dt>Ingredient</dt><dd>{{ ingredient }}</dd></div>{% when None %}{% endmatch %}
-          {% match med.dose_value %}{% when Some with (dose) %}<div><dt>Prescribed dose</dt><dd>{{ dose }}{% match med.dose_unit %}{% when Some with (unit) %} {{ unit }}{% when None %}{% endmatch %}</dd></div>{% when None %}{% endmatch %}
-          {% match med.frequency %}{% when Some with (frequency) %}<div><dt>Frequency</dt><dd>{{ frequency }}</dd></div>{% when None %}{% endmatch %}
-          {% match med.route %}{% when Some with (route) %}<div><dt>Route</dt><dd>{{ route }}</dd></div>{% when None %}{% endmatch %}
-          {% match med.ended_on %}{% when Some with (date) %}<div><dt>End date</dt><dd>{{ date }}</dd></div>{% when None %}{% endmatch %}
-          {% match med.instructions %}{% when Some with (note) %}<div><dt>Instructions</dt><dd>{{ note }}</dd></div>{% when None %}{% endmatch %}
-          {% match med.raw_input %}{% when Some with (note) %}<div><dt>Owner's wording</dt><dd>{{ note }}</dd></div>{% when None %}{% endmatch %}
-        </dl>
-      </div>
-    </details>{% endfor %}
-  </section>
+<section id="documents" class="panel">
+  <h2 class="section-title">{{ t.t("documents") }}</h2>
+  {% if !d.docs.any_shared %}<p class="empty">{{ t.t("documents_not_shared") }}</p>{% else %}
+  <p class="help">{{ t.t("documents_help") }}</p>
+  {% if !d.docs.lab_originals.is_empty() %}
+  <h3>{{ t.t("lab_originals") }}</h3>
+  <ul class="docs">{% for l in d.docs.lab_originals %}<li><a href="{{ l.href }}" target="_blank" rel="noopener noreferrer">{{ l.label }}</a> · <a class="small-link" href="{{ l.extra }}">{{ t.t("report") }}</a></li>{% endfor %}</ul>
+  {% endif %}
+  {% if !d.docs.photos.is_empty() %}
+  <h3>{{ t.t("photos") }}</h3>
+  <ul class="photos">{% for p in d.docs.photos %}<li><a href="{{ p.href }}" target="_blank" rel="noopener noreferrer"><img src="{{ p.href }}" alt="{{ t.t("photo_taken") }} {{ p.label }}" loading="lazy" width="160" height="160"></a><small>{{ p.label }}</small></li>{% endfor %}</ul>
+  {% endif %}
+  {% if d.docs.lab_originals.is_empty() && d.docs.photos.is_empty() %}<p class="empty">{{ t.t("no_documents") }}</p>{% endif %}
+  {% endif %}
+  <p><a class="btn" href="{{ csv_href }}">{{ t.t("csv_export") }}</a> <a class="btn" href="{{ brief_href }}">{{ t.t("nav_brief") }}</a></p>
+</section>
 
-  <p class="medical-note">This information is shared by the pet owner to help a veterinary professional review care. It is not a replacement for an examination, diagnosis or emergency assessment. Passport documents, microchip numbers, original private document downloads and household account details are not included.</p>
+<footer class="disclaimer"><p>{{ t.t("disclaimer") }}</p><p class="muted">{{ t.t("generated") }} {{ viewed }}</p></footer>
 </main>
+</div>
+<div id="pt-detail" class="pt-detail" hidden role="status" aria-live="polite"><span></span><button type="button" aria-label="×">×</button></div>
 </body>
 </html>

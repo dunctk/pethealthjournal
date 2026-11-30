@@ -1,6 +1,6 @@
 # Veterinary share dashboard — implementation contract
 
-Status: proposed, not a claim of shipped functionality. Extend the existing /share/{token} viewer; do not build a parallel app. See [clinical investigations](clinical-investigations.md), [food diary](food-nutrition-diary.md), AGENTS.md and README.md. The existing viewer is documented as already having normalized analyte charts, expandable chronological events, prescription history, case briefs and nutrition. Audit the current implementation and deployment first, then improve gaps rather than duplicate domain logic.
+Status: implemented 2026-11-30 except where listed under "Implementation status" at the end. Extend the existing /share/{token} viewer; do not build a parallel app. See [clinical investigations](clinical-investigations.md), [food diary](food-nutrition-diary.md), AGENTS.md and README.md. The existing viewer is documented as already having normalized analyte charts, expandable chronological events, prescription history, case briefs and nutrition. Audit the current implementation and deployment first, then improve gaps rather than duplicate domain logic.
 
 ## Outcome
 
@@ -37,3 +37,34 @@ Keep Rust/Axum/Askama/HTMX, SeaORM/SQLite WAL and shared domain services. Prefer
 3. Browser checks at ~375/390px and ~1280/1440px, real touch-equivalent tap and keyboard navigation, language switching preserves state, readable chart labels, screen-reader/table equivalence, no overflow or broken links. Test revoke/expiry against every new route, no network requests to third parties, print pagination.
 4. Implement P0 first; then P1/P2 only where supported and safe, report incomplete work precisely. Keep commits focused; run CI, merge when green and authorized, clean merged branches, verify deployed /version and actual synthetic share behaviour; do not equate merge with deployment. Record limitations and actual verification evidence.
 5. Measure success via consented veterinary usability test (find reason, treatment, trend within 60 seconds), not just link opens. Keep telemetry aggregate and privacy-safe. Receiving vet remains free and no sign-in for reading.
+
+## Implementation status (2026-11-30)
+
+Code: `src/share_web.rs` (routes and access), `src/vet_dashboard.rs` (view model and SVG charts), `src/vet_share.rs` (chronological record), `src/i18n.rs` (EN/ES strings, dates, numbers, analyte labels, marker categories), `src/share_data.rs` (share settings, translation cache, vital signs, photo metadata stripping), `src/share_mcp.rs` (MCP tools), `templates/shared_pet.html`, `templates/shared_brief.html`, `static/share.css`, `static/share.js`. Tests: `src/share_tests.rs`, `src/vet_dashboard.rs`, `src/i18n.rs`, `src/share_data.rs`, and the share scenario in `src/mcp_e2e_tests.rs`.
+
+Implemented:
+
+- `/share/{token}`: one page with Overview, Trends, Treatment timeline, Medications, Nutrition, Investigations, Record and (when scoped) Documents. Sticky sidebar on desktop, sticky horizontal section strip and EN/ES switch on mobile, 44 px touch targets, `<details>` for progressive disclosure, no hover-only features.
+- Language: `?lang=en|es` > `phj_share_lang` cookie (Path=/share) > owner default per link. Links carry `range`, `from`, `to`, `marker`, `pin`, `tl`, `tlp`; the switch keeps the current section. Interface strings, dates, computed numbers, symptom/status labels and known analyte names are localized. Printed lab values, units, intervals and drug names are not.
+- Translations: MCP `list_share_translations` / `save_share_translations` or the owner form at `/shares/{id}/translations`. Stored per source field with a source-text hash; stale ones show the original with a label. Provenance shown (owner-approved, owner-typed, assistant). Untranslated text is marked "original wording, not translated" unless the owner says notes are already in the viewing language. No server-side model call.
+- Overview: reason, appointment, owner questions, active prescriptions with dose/frequency/route and start date or "not recorded", last recorded administration, a 30-day no-administration hint, paused items, dated changes in the last 90 days plus stops recorded without an effective date, latest lab results (flagged first) with change, latest weight and change, 30-day owner-recorded symptoms, changes since the owner-entered previous consultation date, missing information, and an evidence key.
+- Trends: weight; lab explorer with quick markers, searchable grouped list (kidney, thyroid, liver, haematology, electrolytes, other), selected marker with latest value, absolute and % change (no % for a zero or negative baseline), per-result reference intervals (a shaded band only when every plotted result printed the same interval), dashed segments for gaps over 90 days, prescription-change guides, tap/keyboard point details, data tables with printed values and report links. Up to four compared markers as small multiples. Range presets 30d/90d/6m/1y/all plus custom. Censored, non-numeric and undated results are listed, never plotted.
+- Vital signs: new `vital_signs` table and MCP `record_vital_sign` / `list_vital_signs` / `delete_vital_sign` for blood pressure, resting respiratory rate and heart rate, with source (owner-measured, owner relaying clinic, clinic record).
+- Synchronized timeline: one date axis with lanes for weight, selected or common lab markers, vitals, recorded kcal/day (partial and refused marked, unlogged blank), one lane per medication (solid for dated periods, dashed where start or end is unknown, administration ticks, ✕ for missed), symptom lanes and dated investigation notes. Numbered guides for dated prescription changes with "examine ±30 days" links. Items without usable dates are listed separately.
+- Medications, nutrition (existing diary calculations over up to 365 days of the range), investigations (grouped by update kind, hypotheses with review status and source, linked evidence, period links into the timeline), and a filterable, paginated record.
+- Documents: per-link opt-in for original lab files and appearance photos (off for existing links). Token and scope are checked on every request, as is pet ownership. Range requests get a full authorised response. Photos have EXIF/XMP/text metadata stripped and are refused if stripping fails.
+- Brief: `/share/{token}/brief` prints a Spanish A4 page then an English one (or `?lang=en|es`) from the same view model. Counts beyond the summary are stated. CSV at `/share/{token}/measurements.csv` neutralises formulas.
+- Owner: Sharing tab sets language, reason and document scope on creation. Each active link has Prepare consultation (`/shares/{id}/settings`), Preview vet view (`/shares/{id}/preview`, the same renderer) and Print brief. MCP `create_vet_share` accepts the same fields, and `update_vet_share` edits them.
+- Privacy: share responses use a strict CSP (`script-src 'self'`, `connect-src 'none'`, no third-party origins), `X-Robots-Tag: noindex`, `no-store` and `no-referrer`. Unknown, expired and revoked links get the same 404. Microchip numbers, passports and original photo filenames are never rendered.
+
+Not implemented / limitations:
+
+- Videos: there is no video storage pipeline. Shared media is limited to lab originals and appearance photos. Prescriptions and vet reports have no document store; their structured records and wording are shown instead.
+- Native PDF: the brief uses browser print (A4 CSS, one page per language for typical records; longer content flows onto another sheet rather than being clipped).
+- Photo selection is all-or-nothing per link. There is no per-photo or per-section selective sharing beyond lab originals and photos.
+- No explicit as-of snapshot. The dashboard is live while the link is valid, and the brief shows its generation time.
+- Free-text vital-sign context and food names are shown as recorded. Food catalogue names are not translatable.
+- Charts are server-rendered SVG. On phones the synchronized timeline scrolls horizontally inside its own container.
+- The 60-second veterinary usability test with a consenting veterinarian has not been run yet.
+
+Synthetic demo for manual checks: `SEED_DIR=/tmp/phj-demo cargo test seed_synthetic_demo -- --ignored --nocapture`, then run the server with the printed `DATABASE_URL`, `BLOOD_TESTS_DIR` and `PET_PHOTOS_DIR` and open the printed share path.

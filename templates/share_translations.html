@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Translations · {{ pet_name }}</title>
+  <link rel="stylesheet" href="/static/share.css">
+</head>
+<body class="vs owner-page">
+<main class="owner-main">
+  <p><a href="/shares/{{ share_id }}/settings">← Vet link settings</a></p>
+  <h1>Translations of {{ pet_name }}'s notes</h1>
+  <p class="help">Type approved translations ({% if lang == "es" %}Spanish{% else %}English{% endif %}) for notes the vet will see. Blank fields keep the original wording. A translation goes out of date automatically if the original note changes. Nothing here is sent to an AI service.</p>
+  <p><a class="btn{% if lang == "es" %} btn-on{% endif %}" href="?lang=es">Spanish</a> <a class="btn{% if lang == "en" %} btn-on{% endif %}" href="?lang=en">English</a></p>
+  {% if saved %}<p class="ok" role="status">Saved.</p>{% endif %}
+  {% if items.is_empty() %}<p class="empty">No free-text notes to translate.</p>{% else %}
+  <form method="post" action="/shares/{{ share_id }}/translations" class="owner-form">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    {% for i in items %}
+    <div class="tr-item tr-{{ i.status }}">
+      <p class="muted">{{ i.source_kind }} · {{ i.field }} · {{ i.context }} · <strong>{{ i.status }}</strong></p>
+      <blockquote>{{ i.original_text }}</blockquote>
+      <label><span class="sr-only">Translation</span><textarea name="tr|{{ i.source_kind }}|{{ i.source_id }}|{{ i.field }}|{{ i.source_hash }}" rows="2" maxlength="4000">{% if i.status == "current" %}{% if let Some(x) = i.translated_text %}{{ x }}{% endif %}{% endif %}</textarea></label>
+    </div>
+    {% endfor %}
+    <button class="btn btn-primary" type="submit">Save translations</button>
+  </form>
+  {% endif %}
+</main>
+</body>
+</html>

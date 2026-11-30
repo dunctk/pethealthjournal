@@ -490,6 +490,10 @@ pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
     )
     .await?;
     ensure_column(db, "pets", "microchip_number", "TEXT").await?;
+    for (column, ddl) in crate::share_data::SHARE_COLUMNS {
+        ensure_column(db, "share_grants", column, ddl).await?;
+    }
+    db.execute(stmt(crate::share_data::MIGRATION_SQL)).await?;
     db.execute(stmt(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_pets_household_microchip ON pets(household_id, microchip_number) WHERE microchip_number IS NOT NULL",
     ))
@@ -1607,6 +1611,20 @@ pub async fn create_weight(
     .await?;
     transaction.commit().await?;
     Ok(id)
+}
+
+/// Full weight history for longitudinal charts (bounded for safety).
+pub async fn list_weights_all(
+    db: &DatabaseConnection,
+    household_id: i64,
+    pet_id: i64,
+) -> anyhow::Result<Vec<crate::domain::WeightEntry>> {
+    let rows = db.query_all(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "SELECT id,pet_id,weight_kg,measured_at,note FROM weight_entries WHERE household_id=? AND pet_id=? ORDER BY measured_at DESC LIMIT 5000",
+        [household_id.into(), pet_id.into()],
+    )).await?;
+    rows.into_iter().map(weight_from_row).collect()
 }
 
 pub async fn list_weights(
@@ -4084,11 +4102,33 @@ pub async fn resolve_share(
         DbBackend::Sqlite,
         r#"SELECT s.id,s.pet_id,p.name AS pet_name,s.label,s.expires_at,s.revoked_at,s.household_id,
                   p.species,p.breed,p.date_of_birth,p.weight_kg
-            FROM share_grants s JOIN pets p ON p.id=s.pet_id
+            FROM share_grants s JOIN pets p ON p.id=s.pet_id AND p.household_id=s.household_id
             WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>?"#,
         [hash.into(), Utc::now().to_rfc3339().into()],
     )).await? else { return Ok(None); };
-    let grant = share_from_row(&row)?;
+    share_with_pet(&row).map(Some)
+}
+
+/// Owner-side lookup of an active (unexpired, unrevoked) share by id, for
+/// previewing exactly what the recipient sees. Household scoped.
+pub async fn resolve_share_by_id(
+    db: &DatabaseConnection,
+    household_id: i64,
+    share_id: i64,
+) -> anyhow::Result<Option<(ShareGrant, Pet)>> {
+    let Some(row) = db.query_one(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        r#"SELECT s.id,s.pet_id,p.name AS pet_name,s.label,s.expires_at,s.revoked_at,s.household_id,
+                  p.species,p.breed,p.date_of_birth,p.weight_kg
+            FROM share_grants s JOIN pets p ON p.id=s.pet_id AND p.household_id=s.household_id
+            WHERE s.household_id=? AND s.id=? AND s.revoked_at IS NULL AND s.expires_at>?"#,
+        [household_id.into(), share_id.into(), Utc::now().to_rfc3339().into()],
+    )).await? else { return Ok(None); };
+    share_with_pet(&row).map(Some)
+}
+
+fn share_with_pet(row: &QueryResult) -> anyhow::Result<(ShareGrant, Pet)> {
+    let grant = share_from_row(row)?;
     let pet = Pet {
         id: row.try_get("", "pet_id")?,
         name: row.try_get("", "pet_name")?,
@@ -4099,7 +4139,7 @@ pub async fn resolve_share(
         weight_kg: row.try_get("", "weight_kg")?,
         initials: initials(&row.try_get::<String>("", "pet_name")?),
     };
-    Ok(Some((grant, pet)))
+    Ok((grant, pet))
 }
 
 async fn audit<C: ConnectionTrait>(
@@ -4275,6 +4315,8 @@ fn prescription_from_row(row: QueryResult) -> anyhow::Result<MedicationPrescript
         ended_on: row.try_get("", "ended_on")?,
         status: row.try_get("", "status")?,
         raw_input: row.try_get("", "raw_input")?,
+        created_at: row.try_get("", "created_at").ok(),
+        updated_at: row.try_get("", "updated_at").ok(),
     })
 }
 
