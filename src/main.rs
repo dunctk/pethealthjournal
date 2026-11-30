@@ -9,6 +9,11 @@ mod db;
 mod domain;
 mod email;
 mod entitlements;
+mod feeding_sessions;
+mod food_library;
+#[cfg(test)]
+mod food_library_tests;
+mod food_mcp;
 mod i18n;
 mod insights;
 #[cfg(test)]

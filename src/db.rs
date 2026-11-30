@@ -421,6 +421,12 @@ pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
     db.execute(stmt(crate::clinical_cases::MIGRATION_SQL))
         .await?;
     db.execute(stmt(crate::nutrition::MIGRATION_SQL)).await?;
+    db.execute(stmt(crate::food_library::MIGRATION_SQL)).await?;
+    for (table, column, ddl) in crate::food_library::COLUMNS {
+        ensure_column(db, table, column, ddl).await?;
+    }
+    db.execute(stmt(crate::feeding_sessions::MIGRATION_SQL))
+        .await?;
     db.execute(stmt(
         r#"
         CREATE TABLE IF NOT EXISTS household_subscriptions (
@@ -1751,7 +1757,7 @@ pub async fn delete_pet(
         .collect::<Result<Vec<_>, _>>()?;
     let mut removed = std::collections::BTreeMap::new();
     // Children before parents so foreign keys hold even with enforcement on.
-    let steps: [(&str, &str); 17] = [
+    let steps: [(&str, &str); 23] = [
         (
             "clinical_cases",
             "DELETE FROM clinical_cases WHERE household_id=? AND pet_id=?",
@@ -1759,6 +1765,30 @@ pub async fn delete_pet(
         (
             "food_intake_requests",
             "DELETE FROM food_intake_requests WHERE household_id=? AND pet_id=?",
+        ),
+        (
+            "feeding_measurements",
+            "DELETE FROM feeding_measurements WHERE session_id IN (SELECT id FROM feeding_sessions WHERE household_id=? AND pet_id=?)",
+        ),
+        (
+            "feeding_requests",
+            "DELETE FROM feeding_requests WHERE session_id IN (SELECT id FROM feeding_sessions WHERE household_id=? AND pet_id=?)",
+        ),
+        (
+            "feeding_sessions",
+            "DELETE FROM feeding_sessions WHERE household_id=? AND pet_id=?",
+        ),
+        (
+            "feeding_bowls_unassigned",
+            "UPDATE feeding_bowls SET assigned_pet_id=NULL WHERE household_id=? AND assigned_pet_id=?",
+        ),
+        (
+            "pet_food_favorites",
+            "DELETE FROM pet_food_favorites WHERE household_id=? AND pet_id=?",
+        ),
+        (
+            "food_aliases",
+            "DELETE FROM food_aliases WHERE household_id=? AND pet_id=?",
         ),
         (
             "food_diary_entries",

@@ -710,6 +710,7 @@ async fn every_mcp_tool_works_end_to_end_with_household_isolation() {
 
     lab_integrity_scenario(&mut h, &owner, &stranger).await;
     food_diary_scenario(&mut h, &owner, &stranger).await;
+    food_library_and_weigh_scenario(&mut h, &owner, &stranger).await;
 
     // Every listed tool was exercised, except provider-backed ones.
     let missing: Vec<_> = tools
@@ -1442,6 +1443,308 @@ async fn vet_share_preparation_scenario(
         owner,
         "delete_vital_sign",
         json!({"vital_id":vital["vital"]["id"]}),
+    )
+    .await;
+}
+
+/// Reusable food library (aliases, conversions, favourites, versions) and
+/// weigh-in / weigh-out sessions over MCP, with cross-household denial.
+async fn food_library_and_weigh_scenario(h: &mut Harness, owner: &str, stranger: &str) {
+    let pet = h
+        .ok(owner, "add_pet", json!({"name":"Tama","species":"Cat"}))
+        .await;
+    let pet_id = pet["pet_id"].as_i64().unwrap();
+
+    let food = h
+        .ok(
+            owner,
+            "add_food",
+            json!({
+                "name": "Kidney Care Pouch",
+                "category": "prescription_diet",
+                "nutrition_basis": "per_100g",
+                "kcal_per_basis": 100,
+                "nutrition_confidence": "verified",
+                "nutrition_source": "pouch label",
+                "nutrition_source_date": "2026-11-01",
+                "aliases": ["kidney pouch"],
+                "unit_conversions": [{"unit":"pouch","amount":100,"base_unit":"g","source":"label"}]
+            }),
+        )
+        .await;
+    let food_id = food["food"]["id"].as_i64().unwrap();
+    assert_eq!(food["food"]["unit_conversions"][0]["amount"], 100.0);
+
+    let alias = h
+        .ok(
+            owner,
+            "add_food_alias",
+            json!({"food_id": food_id, "alias": "her usual", "pet_id": pet_id}),
+        )
+        .await;
+    let resolved = h
+        .ok(
+            owner,
+            "resolve_food",
+            json!({"query": "her usual", "pet_id": pet_id}),
+        )
+        .await;
+    assert_eq!(resolved["status"], "unique");
+    assert_eq!(resolved["food"]["id"], food_id);
+    h.err(
+        stranger,
+        "add_food_alias",
+        json!({"food_id": food_id, "alias": "x"}),
+    )
+    .await;
+    let foreign = h
+        .ok(stranger, "resolve_food", json!({"query": "kidney pouch"}))
+        .await;
+    assert_eq!(foreign["status"], "not_found");
+
+    // "She ate half a pouch of her usual" — one call, 50 g, 50 kcal.
+    let meal = h
+        .ok(owner, "record_food_intake", json!({
+            "pet_id": pet_id,
+            "original_wording": "she ate half a pouch of her usual",
+            "items": [{"food_ref": "her usual", "intake_status": "consumed_partial", "consumed_amount": 0.5, "consumed_unit": "pouch"}]
+        }))
+        .await;
+    assert_eq!(meal["entries"][0]["resolved_amount"], 50.0);
+    assert_eq!(meal["entries"][0]["computed_kcal"], 50.0);
+    assert_eq!(meal["conversion_warnings"].as_array().unwrap().len(), 0);
+    let tin = h
+        .ok(owner, "record_food_intake", json!({
+            "pet_id": pet_id, "original_wording": "a tin",
+            "items": [{"food_item_id": food_id, "intake_status": "consumed_all", "consumed_amount": 1, "consumed_unit": "tin"}]
+        }))
+        .await;
+    assert_eq!(tin["conversion_warnings"].as_array().unwrap().len(), 1);
+    let unknown_ref = h
+        .err(
+            owner,
+            "record_food_intake",
+            json!({
+                "pet_id": pet_id, "original_wording": "x",
+                "items": [{"food_ref": "mystery stew", "intake_status": "consumed_all"}]
+            }),
+        )
+        .await;
+    assert!(unknown_ref.contains("not found"), "{unknown_ref}");
+
+    let conv = h
+        .ok(owner, "set_food_unit_conversion", json!({"food_id": food_id, "unit": "tin", "amount": 85, "base_unit": "g", "source": "weighed"}))
+        .await;
+    assert_eq!(conv["food"]["version"], 2);
+    h.err(
+        stranger,
+        "set_food_unit_conversion",
+        json!({"food_id": food_id, "unit": "tin", "amount": 1, "base_unit": "g"}),
+    )
+    .await;
+    let got = h.ok(owner, "get_food", json!({"food_id": food_id})).await;
+    assert_eq!(got["versions"].as_array().unwrap().len(), 2);
+    let tin_conv = got["food"]["unit_conversions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["unit"] == "tin")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    h.err(stranger, "get_food", json!({"food_id": food_id}))
+        .await;
+    h.err(
+        stranger,
+        "remove_food_unit_conversion",
+        json!({"conversion_id": tin_conv}),
+    )
+    .await;
+    h.ok(
+        owner,
+        "remove_food_unit_conversion",
+        json!({"conversion_id": tin_conv}),
+    )
+    .await;
+    h.err(
+        stranger,
+        "remove_food_alias",
+        json!({"alias_id": alias["alias"]["id"]}),
+    )
+    .await;
+    h.ok(
+        owner,
+        "remove_food_alias",
+        json!({"alias_id": alias["alias"]["id"]}),
+    )
+    .await;
+
+    h.ok(
+        owner,
+        "set_pet_food_favorite",
+        json!({"pet_id": pet_id, "food_id": food_id}),
+    )
+    .await;
+    h.err(
+        stranger,
+        "set_pet_food_favorite",
+        json!({"pet_id": pet_id, "food_id": food_id}),
+    )
+    .await;
+    let pet_foods = h.ok(owner, "list_foods", json!({"pet_id": pet_id})).await;
+    assert_eq!(pet_foods["items"][0]["pet_favorite"], true);
+    h.err(stranger, "list_foods", json!({"pet_id": pet_id}))
+        .await;
+
+    // Bowls and a weigh session: tare 125, start 210, leftover 155.
+    let bowl = h
+        .ok(owner, "upsert_bowl", json!({"name": "Steel bowl", "aliases": ["metal bowl"], "empty_weight_g": 125, "assigned_pet_id": pet_id}))
+        .await;
+    let bowl_id = bowl["bowl"]["id"].as_i64().unwrap();
+    assert!(bowl["bowl"]["empty_weight_measured_at"].is_string());
+    let bowls = h.ok(owner, "list_bowls", json!({})).await;
+    assert_eq!(bowls["count"], 1);
+    assert_eq!(h.ok(stranger, "list_bowls", json!({})).await["count"], 0);
+    h.err(
+        stranger,
+        "upsert_bowl",
+        json!({"bowl_id": bowl_id, "name": "mine"}),
+    )
+    .await;
+
+    let opened = h
+        .ok(owner, "open_feeding_session", json!({
+            "pet_id": pet_id, "bowl": "metal bowl", "food_ref": "kidney pouch",
+            "use_saved_bowl_tare": true, "gross_g": 210,
+            "original_wording": "Put kidney food in the steel bowl", "idempotency_key": "e2e-open"
+        }))
+        .await;
+    let session_id = opened["session"]["id"].as_i64().unwrap();
+    assert_eq!(opened["totals"]["offered_g"], 85.0);
+    let retry = h
+        .ok(owner, "open_feeding_session", json!({
+            "pet_id": pet_id, "bowl": "metal bowl", "food_ref": "kidney pouch",
+            "use_saved_bowl_tare": true, "gross_g": 210,
+            "original_wording": "Put kidney food in the steel bowl", "idempotency_key": "e2e-open"
+        }))
+        .await;
+    assert_eq!(retry["session"]["id"], session_id);
+    h.err(
+        stranger,
+        "open_feeding_session",
+        json!({"pet_id": pet_id, "food_name": "x", "net_g": 10, "original_wording": "x"}),
+    )
+    .await;
+
+    let open_list = h
+        .ok(owner, "list_feeding_sessions", json!({"pet_id": pet_id}))
+        .await;
+    assert_eq!(open_list["count"], 1);
+    assert_eq!(
+        h.ok(stranger, "list_feeding_sessions", json!({})).await["count"],
+        0
+    );
+
+    let too_heavy = h
+        .err(
+            owner,
+            "add_feeding_measurement",
+            json!({"pet_id": pet_id, "kind": "interim", "gross_g": 260}),
+        )
+        .await;
+    assert!(too_heavy.contains("top_up"), "{too_heavy}");
+    h.ok(
+        owner,
+        "add_feeding_measurement",
+        json!({"pet_id": pet_id, "kind": "interim", "gross_g": 180, "observed_minutes_ago": 5}),
+    )
+    .await;
+    h.err(
+        stranger,
+        "add_feeding_measurement",
+        json!({"session_id": session_id, "kind": "interim", "gross_g": 170}),
+    )
+    .await;
+
+    let closed = h
+        .ok(owner, "close_feeding_session", json!({"pet_id": pet_id, "gross_g": 155, "leftover_disposition": "discarded", "idempotency_key": "e2e-close"}))
+        .await;
+    assert_eq!(closed["session"]["estimated_eaten_g"], 55.0);
+    assert_eq!(closed["session"]["estimated_kcal"], 55.0);
+    assert!(closed["day_summary"].is_object());
+    let closed_again = h
+        .ok(
+            owner,
+            "close_feeding_session",
+            json!({"pet_id": pet_id, "gross_g": 155, "idempotency_key": "e2e-close"}),
+        )
+        .await;
+    assert_eq!(closed_again["session"]["id"], session_id);
+    h.err(
+        stranger,
+        "get_feeding_session",
+        json!({"session_id": session_id}),
+    )
+    .await;
+    let got = h
+        .ok(
+            owner,
+            "get_feeding_session",
+            json!({"session_id": session_id}),
+        )
+        .await;
+    assert_eq!(got["diary_entry_ids"].as_array().unwrap().len(), 1);
+
+    let final_id = got["measurements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["kind"] == "final")
+        .unwrap()["id"]
+        .clone();
+    let corrected = h
+        .ok(owner, "correct_feeding_session", json!({"session_id": session_id, "measurement_id": final_id, "gross_g": 165, "reason": "misread"}))
+        .await;
+    assert_eq!(corrected["session"]["disappearance_g"], 45.0);
+    h.err(
+        stranger,
+        "correct_feeding_session",
+        json!({"session_id": session_id, "tare_g": 1}),
+    )
+    .await;
+    h.err(
+        stranger,
+        "reopen_feeding_session",
+        json!({"session_id": session_id}),
+    )
+    .await;
+    let reopened = h
+        .ok(
+            owner,
+            "reopen_feeding_session",
+            json!({"session_id": session_id}),
+        )
+        .await;
+    assert_eq!(reopened["diary_entry_ids"].as_array().unwrap().len(), 0);
+    h.err(
+        stranger,
+        "cancel_feeding_session",
+        json!({"session_id": session_id}),
+    )
+    .await;
+    let cancelled = h
+        .ok(
+            owner,
+            "cancel_feeding_session",
+            json!({"session_id": session_id, "reason": "test"}),
+        )
+        .await;
+    assert_eq!(cancelled["session"]["status"], "cancelled");
+
+    h.ok(
+        owner,
+        "delete_pet",
+        json!({"pet_id": pet_id, "confirm_name": "Tama", "confirm": true}),
     )
     .await;
 }

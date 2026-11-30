@@ -578,3 +578,12 @@ details[open] > summary .vet-chevron { transform: rotate(180deg); }
 @media (max-width: 480px) {
   .food-kpi-grid { grid-template-columns: 1fr; }
 }
+
+/* Food library chips and weigh-in feeding sessions */
+.food-inline-chip { display: inline-flex; align-items: center; gap: .2rem; margin: .2rem .35rem .2rem 0; }
+.food-inline-chip .quiet-action { min-width: 28px; min-height: 28px; }
+.feeding-session-row h4 { overflow-wrap: anywhere; }
+.feeding-measurements { margin: .35rem 0 .6rem; padding-left: 1.1rem; color: var(--soft); font: .78rem/1.5 var(--mono); }
+.feeding-measurements small { opacity: .7; margin-left: .35rem; }
+.food-catalogue-row > .food-catalogue-actions { display: flex; flex-direction: column; align-items: flex-end; gap: .2rem; }
+@media (max-width: 640px) { .food-catalogue-row > .food-catalogue-actions { flex-direction: row; flex-wrap: wrap; align-items: center; } }

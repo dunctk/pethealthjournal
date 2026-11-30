@@ -74,6 +74,38 @@ pub fn router(state: AppState) -> Router {
             "/food/catalogue/{id}/favorite",
             post(toggle_food_favorite_route),
         )
+        .route(
+            "/food/catalogue/{id}/pet-favorite",
+            post(toggle_pet_food_favorite_route),
+        )
+        .route("/food/catalogue/{id}/aliases", post(add_food_alias_route))
+        .route("/food/aliases/{id}/delete", post(delete_food_alias_route))
+        .route(
+            "/food/catalogue/{id}/conversions",
+            post(add_food_conversion_route),
+        )
+        .route(
+            "/food/conversions/{id}/delete",
+            post(delete_food_conversion_route),
+        )
+        .route("/food/bowls", post(save_bowl_route))
+        .route("/food/sessions", post(open_feeding_session_route))
+        .route(
+            "/food/sessions/{id}/measure",
+            post(measure_feeding_session_route),
+        )
+        .route(
+            "/food/sessions/{id}/close",
+            post(close_feeding_session_route),
+        )
+        .route(
+            "/food/sessions/{id}/cancel",
+            post(cancel_feeding_session_route),
+        )
+        .route(
+            "/food/sessions/{id}/reopen",
+            post(reopen_feeding_session_route),
+        )
         .route("/food/targets", post(set_food_target_route))
         .route("/food/targets/clear", post(clear_food_target_route))
         .route("/symptoms", post(create_symptom))
@@ -1488,8 +1520,39 @@ async fn render_food_tab(
     let foods =
         crate::nutrition::list_foods(&state.db, household_id, None, None, false, false, 150)
             .await?;
-    let frequent_foods =
-        crate::nutrition::list_frequent_foods(&state.db, household_id, pet.id, 6).await?;
+    let pet_foods = crate::food_library::list_pet_foods(&state.db, household_id, pet.id, 8).await?;
+    let pet_favorite_ids: Vec<i64> = pet_foods
+        .iter()
+        .filter(|c| c.pet_favorite)
+        .map(|c| c.food.id)
+        .collect();
+    let frequent_foods: Vec<crate::nutrition::FoodItem> = pet_foods
+        .into_iter()
+        .filter(|c| c.pet_favorite || c.last_logged_on.is_some() || c.food.is_favorite)
+        .map(|c| c.food)
+        .collect();
+    let bowls = crate::feeding_sessions::list_bowls(&state.db, household_id, false).await?;
+    let open_sessions = crate::feeding_sessions::list_sessions(
+        &state.db,
+        household_id,
+        Some(pet.id),
+        Some("open"),
+        20,
+    )
+    .await?;
+    let recent_sessions: Vec<crate::feeding_sessions::SessionView> =
+        crate::feeding_sessions::list_sessions(
+            &state.db,
+            household_id,
+            Some(pet.id),
+            Some("any"),
+            12,
+        )
+        .await?
+        .into_iter()
+        .filter(|v| v.session.status != "open")
+        .take(6)
+        .collect();
 
     Ok(TabFoodTemplate {
         pet: pet.clone(),
@@ -1504,6 +1567,10 @@ async fn render_food_tab(
         chart,
         foods,
         frequent_foods,
+        pet_favorite_ids,
+        bowls,
+        open_sessions,
+        recent_sessions,
         active_target,
         notice,
         error_msg,
@@ -1887,6 +1954,16 @@ struct FoodCatalogueForm {
     nutrition_source: Option<String>,
     #[serde(default)]
     is_favorite: Option<String>,
+    #[serde(default)]
+    nutrition_source_date: Option<String>,
+    #[serde(default)]
+    aliases: Option<String>,
+    #[serde(default)]
+    conversion_unit: Option<String>,
+    #[serde(default, deserialize_with = "empty_str_as_none")]
+    conversion_amount: Option<f64>,
+    #[serde(default)]
+    conversion_base_unit: Option<String>,
 }
 
 async fn create_food_catalogue_route(
@@ -1930,6 +2007,33 @@ async fn create_food_catalogue_route(
             .map(ToOwned::to_owned),
         notes: None,
         is_favorite: form.is_favorite.is_some(),
+        nutrition_source_date: clean_optional(form.nutrition_source_date.as_deref(), 10)
+            .map(ToOwned::to_owned),
+        aliases: form
+            .aliases
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        unit_conversions: match (
+            clean_optional(form.conversion_unit.as_deref(), 40),
+            form.conversion_amount,
+        ) {
+            (Some(unit), Some(amount)) => vec![crate::nutrition::UnitConversion {
+                id: None,
+                unit: unit.to_owned(),
+                amount,
+                base_unit: clean_optional(form.conversion_base_unit.as_deref(), 5)
+                    .unwrap_or("g")
+                    .to_owned(),
+                source: clean_optional(form.nutrition_source.as_deref(), 300)
+                    .map(ToOwned::to_owned),
+            }],
+            _ => Vec::new(),
+        },
     };
     let (notice, err) = match crate::nutrition::create_food(
         &state.db,
@@ -4877,10 +4981,24 @@ struct TabFoodTemplate {
     chart: crate::nutrition::WeightCalorieChart,
     foods: Vec<crate::nutrition::FoodItem>,
     frequent_foods: Vec<crate::nutrition::FoodItem>,
+    pet_favorite_ids: Vec<i64>,
+    bowls: Vec<crate::feeding_sessions::Bowl>,
+    open_sessions: Vec<crate::feeding_sessions::SessionView>,
+    recent_sessions: Vec<crate::feeding_sessions::SessionView>,
     active_target: Option<crate::nutrition::NutritionTarget>,
     notice: Option<String>,
     error_msg: Option<String>,
     undo_entry_id: Option<i64>,
+}
+
+impl TabFoodTemplate {
+    fn is_pet_favorite(&self, food_id: &i64) -> bool {
+        self.pet_favorite_ids.contains(food_id)
+    }
+
+    fn bowl_option_label(&self, bowl: &crate::feeding_sessions::Bowl) -> String {
+        format!("{} ({})", bowl.name, bowl.tare_label())
+    }
 }
 
 #[derive(Template)]
@@ -5094,4 +5212,442 @@ mod tests {
             None
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Food library and weigh-in / weigh-out feeding session routes
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct FoodLibraryForm {
+    pet_id: i64,
+    #[serde(default)]
+    selected_date: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    pet_scoped: Option<String>,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default, deserialize_with = "empty_str_as_none")]
+    amount: Option<f64>,
+    #[serde(default)]
+    base_unit: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default, deserialize_with = "empty_str_as_none")]
+    bowl_id: Option<i64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    aliases: Option<String>,
+    #[serde(default, deserialize_with = "empty_str_as_none")]
+    empty_weight_g: Option<f64>,
+    #[serde(default)]
+    assign_to_pet: Option<String>,
+    #[serde(default, deserialize_with = "empty_str_as_none")]
+    food_item_id: Option<i64>,
+    #[serde(default)]
+    food_name: Option<String>,
+    #[serde(default)]
+    tare_mode: Option<String>,
+    #[serde(default, deserialize_with = "empty_str_as_none")]
+    tare_g: Option<f64>,
+    #[serde(default)]
+    save_tare: Option<String>,
+    #[serde(default)]
+    reading_mode: Option<String>,
+    #[serde(default, deserialize_with = "empty_str_as_none")]
+    weight_g: Option<f64>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "empty_str_as_none")]
+    amount_g: Option<f64>,
+    #[serde(default)]
+    disposition: Option<String>,
+    #[serde(default)]
+    attribution: Option<String>,
+    #[serde(default)]
+    original_wording: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl FoodLibraryForm {
+    fn selected(&self) -> String {
+        self.selected_date
+            .clone()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| Utc::now().date_naive().format("%Y-%m-%d").to_string())
+    }
+
+    fn reading(&self) -> crate::feeding_sessions::Reading {
+        match (self.reading_mode.as_deref(), self.weight_g) {
+            (Some("net"), Some(w)) => crate::feeding_sessions::Reading {
+                gross_g: None,
+                net_g: Some(w),
+            },
+            (_, Some(w)) => crate::feeding_sessions::Reading {
+                gross_g: Some(w),
+                net_g: None,
+            },
+            _ => crate::feeding_sessions::Reading::default(),
+        }
+    }
+
+    fn wording(&self, fallback: &str) -> String {
+        clean_optional(self.original_wording.as_deref(), 2000)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+}
+
+/// Runs a Food-tab action for a pet of this household and re-renders the tab
+/// with the outcome as a notice or error.
+async fn food_library_action<F, Fut>(
+    state: &AppState,
+    user: &UserAccount,
+    headers: &HeaderMap,
+    form: &FoodLibraryForm,
+    action: F,
+) -> Result<Response, AppError>
+where
+    F: FnOnce(Pet) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
+    let pet = db::get_pet(&state.db, user.household_id, form.pet_id)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let selected = form.selected();
+    let (notice, err) = match action(pet.clone()).await {
+        Ok(msg) => (Some(msg), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let weights = db::list_weights(&state.db, user.household_id, pet.id).await?;
+    let html = render_food_tab(
+        state,
+        user.household_id,
+        &pet,
+        Some(&selected),
+        &weights,
+        notice,
+        err,
+        None,
+    )
+    .await?;
+    Ok(food_tab_response(headers, pet.id, &selected, false, html))
+}
+
+async fn toggle_pet_food_favorite_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    food_library_action(&state, &user, &headers, &form, |pet| async move {
+        let current = crate::food_library::list_pet_foods(&db_, hh, pet.id, 200)
+            .await?
+            .into_iter()
+            .any(|c| c.food.id == id && c.pet_favorite);
+        crate::food_library::set_pet_favorite(&db_, hh, &actor, pet.id, id, !current).await?;
+        Ok(if current {
+            format!("Removed from {}'s usual foods.", pet.name)
+        } else {
+            format!("Added to {}'s usual foods.", pet.name)
+        })
+    })
+    .await
+}
+
+async fn add_food_alias_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    let alias = form.alias.clone().unwrap_or_default();
+    let scoped = form.pet_scoped.is_some();
+    food_library_action(&state, &user, &headers, &form, |pet| async move {
+        let saved = crate::food_library::add_alias(
+            &db_,
+            hh,
+            &actor,
+            id,
+            &alias,
+            scoped.then_some(pet.id),
+            None,
+        )
+        .await?;
+        Ok(format!("Saved alias '{}'.", saved.alias))
+    })
+    .await
+}
+
+async fn delete_food_alias_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    food_library_action(&state, &user, &headers, &form, |_| async move {
+        match crate::food_library::remove_alias(&db_, hh, &actor, id).await? {
+            Some(a) => Ok(format!("Removed alias '{}'.", a.alias)),
+            None => Err(anyhow::anyhow!("Alias not found.")),
+        }
+    })
+    .await
+}
+
+async fn add_food_conversion_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    let conversion = crate::nutrition::UnitConversion {
+        id: None,
+        unit: form.unit.clone().unwrap_or_default(),
+        amount: form.amount.unwrap_or(f64::NAN),
+        base_unit: form.base_unit.clone().unwrap_or_else(|| "g".into()),
+        source: clean_optional(form.source.as_deref(), 300).map(ToOwned::to_owned),
+    };
+    food_library_action(&state, &user, &headers, &form, |_| async move {
+        let food = crate::food_library::set_conversion(&db_, hh, &actor, id, conversion).await?;
+        Ok(format!(
+            "Saved conversion for {} (now version {}; past entries unchanged).",
+            food.display_name(),
+            food.version
+        ))
+    })
+    .await
+}
+
+async fn delete_food_conversion_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    food_library_action(&state, &user, &headers, &form, |_| async move {
+        match crate::food_library::remove_conversion(&db_, hh, &actor, id).await? {
+            Some(food) => Ok(format!("Removed conversion from {}.", food.display_name())),
+            None => Err(anyhow::anyhow!("Conversion not found.")),
+        }
+    })
+    .await
+}
+
+async fn save_bowl_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    let bowl_id = form.bowl_id;
+    let input = crate::feeding_sessions::BowlInput {
+        name: clean_optional(form.name.as_deref(), 80).map(ToOwned::to_owned),
+        aliases: form.aliases.as_deref().map(|a| {
+            a.split(',')
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        }),
+        empty_weight_g: form.empty_weight_g.map(Some),
+        assigned_pet_id: None,
+        notes: None,
+        archived: None,
+    };
+    let assign = form.assign_to_pet.is_some();
+    food_library_action(&state, &user, &headers, &form, |pet| async move {
+        let mut input = input;
+        if assign {
+            input.assigned_pet_id = Some(Some(pet.id));
+        }
+        let bowl = crate::feeding_sessions::upsert_bowl(&db_, hh, &actor, bowl_id, input).await?;
+        Ok(format!(
+            "Saved bowl '{}' · {}.",
+            bowl.name,
+            bowl.tare_label()
+        ))
+    })
+    .await
+}
+
+async fn open_feeding_session_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    let tare = match (form.tare_mode.as_deref(), form.tare_g) {
+        (Some("saved"), _) => crate::feeding_sessions::TareChoice::SavedBowl,
+        (Some("fresh") | None, Some(t)) => crate::feeding_sessions::TareChoice::Fresh(t),
+        _ => crate::feeding_sessions::TareChoice::None,
+    };
+    let input = crate::feeding_sessions::OpenSession {
+        pet_id: form.pet_id,
+        bowl_id: form.bowl_id,
+        bowl_ref: None,
+        food: crate::feeding_sessions::FoodChoice {
+            food_item_id: form.food_item_id,
+            food_ref: None,
+            food_name: clean_optional(form.food_name.as_deref(), 140).map(ToOwned::to_owned),
+        },
+        tare,
+        save_tare_to_bowl: form.save_tare.is_some(),
+        initial: form.reading(),
+        fed_on: form
+            .selected_date
+            .clone()
+            .filter(|d| d.as_str() != Utc::now().date_naive().format("%Y-%m-%d").to_string()),
+        observed_at: None,
+        original_wording: form.wording("Weighed food into bowl"),
+        source: "manual_web".into(),
+        device_id: None,
+        idempotency_key: None,
+    };
+    food_library_action(&state, &user, &headers, &form, |_| async move {
+        let view = crate::feeding_sessions::open_session(&db_, hh, &actor, input).await?;
+        Ok(format!(
+            "Started weigh session #{} with {} of {}. Nothing counts as eaten until you weigh the leftovers.",
+            view.session.id,
+            view.offered_label(),
+            view.food_names()
+        ))
+    })
+    .await
+}
+
+async fn measure_feeding_session_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    let kind = form.kind.clone().unwrap_or_else(|| "interim".into());
+    let (reading, amount) = if kind == "interim" {
+        (form.reading(), None)
+    } else {
+        (crate::feeding_sessions::Reading::default(), form.amount_g)
+    };
+    let input = crate::feeding_sessions::AddMeasurement {
+        kind,
+        reading,
+        amount_g: amount,
+        before: crate::feeding_sessions::Reading::default(),
+        food: crate::feeding_sessions::FoodChoice {
+            food_item_id: form.food_item_id,
+            ..Default::default()
+        },
+        observed_at: None,
+        original_wording: clean_optional(form.original_wording.as_deref(), 2000)
+            .map(ToOwned::to_owned),
+        notes: None,
+        device_id: None,
+        idempotency_key: None,
+    };
+    food_library_action(&state, &user, &headers, &form, |_| async move {
+        let session = crate::feeding_sessions::get_session(&db_, hh, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Feeding session not found."))?
+            .session;
+        let view =
+            crate::feeding_sessions::add_measurement(&db_, hh, &actor, &session, input).await?;
+        Ok(format!(
+            "Recorded. At most {} can still be in the bowl.",
+            view.max_in_bowl_label()
+        ))
+    })
+    .await
+}
+
+async fn close_feeding_session_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    let input = crate::feeding_sessions::CloseSession {
+        leftover: form.reading(),
+        disposition: form
+            .disposition
+            .clone()
+            .unwrap_or_else(|| "discarded".into()),
+        attribution: form
+            .attribution
+            .clone()
+            .unwrap_or_else(|| "single_pet".into()),
+        observed_at: None,
+        original_wording: clean_optional(form.original_wording.as_deref(), 2000)
+            .map(ToOwned::to_owned),
+        notes: None,
+        device_id: None,
+        idempotency_key: None,
+    };
+    food_library_action(&state, &user, &headers, &form, |_| async move {
+        let session = crate::feeding_sessions::get_session(&db_, hh, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Feeding session not found."))?
+            .session;
+        let view =
+            crate::feeding_sessions::close_session(&db_, hh, &actor, &session, input).await?;
+        Ok(format!(
+            "Closed session #{}: {}",
+            view.session.id,
+            view.session.summary_label()
+        ))
+    })
+    .await
+}
+
+async fn cancel_feeding_session_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    let reason = clean_optional(form.reason.as_deref(), 500).map(ToOwned::to_owned);
+    food_library_action(&state, &user, &headers, &form, |_| async move {
+        crate::feeding_sessions::cancel_session(&db_, hh, &actor, id, reason.as_deref()).await?;
+        Ok(format!(
+            "Cancelled session #{id}; nothing recorded as eaten."
+        ))
+    })
+    .await
+}
+
+async fn reopen_feeding_session_route(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserAccount>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<FoodLibraryForm>,
+) -> Result<Response, AppError> {
+    let (db_, hh, actor) = (state.db.clone(), user.household_id, user.audit_actor());
+    food_library_action(&state, &user, &headers, &form, |_| async move {
+        crate::feeding_sessions::reopen_session(&db_, hh, &actor, id).await?;
+        Ok(format!(
+            "Reopened session #{id}; its diary entry was removed until you close it again."
+        ))
+    })
+    .await
 }

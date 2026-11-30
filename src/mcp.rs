@@ -726,7 +726,7 @@ async fn handle(
                 "protocolVersion": negotiated,
                 "capabilities":{"tools":{"listChanged":false}},
                 "serverInfo":{"name":"pethealth","version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Pet Health Journal is a longitudinal pet health record. You (the assistant) interpret the owner's words and call structured tools; the server timestamps and preserves the original wording. Prefer record_observation or a typed record_* tool over record_health_event to avoid a second model call. For food and nutrition: check list_foods before adding duplicates, use add_food to save reusable foods with explicit nutrition_basis/nutrition_source/nutrition_confidence (never fabricate nutrient values), and record meals atomically with record_food_intake even when nutrition is unknown. Never equate unknown intake or unlogged days with fasting/zero, never prescribe calorie/nutrient targets automatically, and clearly distinguish chronological association from causation. Never diagnose, prescribe, or promise emergency monitoring. Findings from get_health_insights describe measured change only. First run: if list_pets returns no pets, the owner is new; ask for their pet's name and species (breed and birth date are optional), then call add_pet before recording anything."
+                "instructions":"Pet Health Journal is a longitudinal pet health record. You (the assistant) interpret the owner's words and call structured tools; the server timestamps and preserves the original wording. Prefer record_observation or a typed record_* tool over record_health_event to avoid a second model call. For food and nutrition: check list_foods before adding duplicates, use add_food to save reusable foods with explicit nutrition_basis/nutrition_source/nutrition_confidence (never fabricate nutrient values), and record meals atomically with record_food_intake even when nutrition is unknown. Reuse the household food library: resolve owner phrases like 'her usual renal food' with resolve_food or food_ref (only a unique exact name/alias match is used; ask the owner when ambiguous), save aliases and explicit unit conversions (e.g. 1 pouch = 100 g from the label; never assume a pouch, can or scoop size). For kitchen-scale feeding, use bowls and weigh sessions: open_feeding_session (tare or saved bowl tare + reading), add_feeding_measurement for checks/top-ups, close_feeding_session with the leftover weight; an open session is never counted as eaten, and shared bowls or mixed foods are not split by guesswork. Never equate unknown intake or unlogged days with fasting/zero, never prescribe calorie/nutrient targets automatically, and clearly distinguish chronological association from causation. Never diagnose, prescribe, or promise emergency monitoring. Findings from get_health_insights describe measured change only. First run: if list_pets returns no pets, the owner is new; ask for their pet's name and species (breed and birth date are optional), then call add_pet before recording anything."
             }))
         }
         "notifications/initialized" => Ok(Value::Null),
@@ -784,6 +784,7 @@ fn tool_list() -> Value {
     if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
         tools.extend(lab_edit_tools());
         tools.extend(food_diary_tools());
+        tools.extend(crate::food_mcp::tools());
         tools.extend(crate::share_mcp::tools());
     }
     list
@@ -794,6 +795,7 @@ fn food_diary_tools() -> Vec<Value> {
         "type": "object",
         "properties": {
             "food_item_id": {"type": "integer", "description": "Existing household catalogue food id from list_foods. Prefer reusing catalogue foods."},
+            "food_ref": {"type": "string", "maxLength": 120, "description": "Library food name or alias (e.g. 'her usual renal food', 'pollo renal'). Must resolve to exactly one food, otherwise an error lists candidates to ask the owner about."},
             "food_name": {"type": "string", "maxLength": 140, "description": "Ad-hoc food name when food_item_id is omitted."},
             "brand": {"type": "string", "maxLength": 100},
             "variant": {"type": "string", "maxLength": 120},
@@ -831,7 +833,8 @@ fn food_diary_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 120, "description": "Optional substring match on name, brand, or variant."},
+                    "query": {"type": "string", "maxLength": 120, "description": "Optional substring match on name, brand, variant or alias."},
+                    "pet_id": {"type": "integer", "description": "Order for this pet: its favourites, then recently logged foods, with last_logged_on."},
                     "category": {"type": "string", "enum": ["commercial_wet","commercial_dry","prescription_diet","treat","supplement","human_food","custom_prep"]},
                     "favorites_only": {"type": "boolean", "default": false},
                     "include_archived": {"type": "boolean", "default": false},
@@ -865,7 +868,10 @@ fn food_diary_tools() -> Vec<Value> {
                     "nutrition_confidence": {"type": "string", "enum": ["verified","estimated","unknown"], "default": "unknown"},
                     "nutrition_source": {"type": "string", "maxLength": 500, "description": "Where the nutrition data came from (e.g. product label, USDA FoodData Central, vet)."},
                     "notes": {"type": "string", "maxLength": 1000},
-                    "is_favorite": {"type": "boolean", "default": false}
+                    "is_favorite": {"type": "boolean", "default": false},
+                    "nutrition_source_date": {"type": "string", "description": "YYYY-MM-DD the label/source was read."},
+                    "aliases": {"type": "array", "maxItems": 30, "items": {"type": "string", "maxLength": 120}, "description": "Other names the owner uses, in any language (e.g. 'renal pouch', 'pollo renal')."},
+                    "unit_conversions": {"type": "array", "maxItems": 20, "items": crate::food_mcp::conversion_schema(), "description": "Explicit conversions such as 1 pouch = 100 g from the label. Never assume a size."}
                 },
                 "required": ["name"]
             }
@@ -897,7 +903,8 @@ fn food_diary_tools() -> Vec<Value> {
                     "nutrition_source": {"type": "string", "maxLength": 500},
                     "notes": {"type": "string", "maxLength": 1000},
                     "is_favorite": {"type": "boolean"},
-                    "archived": {"type": "boolean"}
+                    "archived": {"type": "boolean"},
+                    "nutrition_source_date": {"type": "string", "description": "YYYY-MM-DD"}
                 },
                 "required": ["food_id"]
             }
@@ -2669,9 +2676,12 @@ async fn call_tool(
         }
         other => match call_food_tool(state, user, other, &args).await {
             Some(result) => result?,
-            None => match crate::share_mcp::call(state, user, other, &args).await {
+            None => match crate::food_mcp::call(state, user, other, &args).await {
                 Some(result) => result?,
-                None => return Err((-32601, format!("Unknown tool: {name}"))),
+                None => match crate::share_mcp::call(state, user, other, &args).await {
+                    Some(result) => result?,
+                    None => return Err((-32601, format!("Unknown tool: {name}"))),
+                },
             },
         },
     };
@@ -2716,6 +2726,9 @@ async fn call_food_tool(
 
     let result = match name {
         "list_foods" => async {
+            if let Some(pet_id) = args.get("pet_id").and_then(Value::as_i64) {
+                return crate::food_mcp::list_pet_foods(state, user, pet_id, args).await;
+            }
             let items = crate::nutrition::list_foods(
                 &state.db,
                 user.household_id,
@@ -2766,6 +2779,10 @@ async fn call_food_tool(
                     .get("is_favorite")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                nutrition_source_date: string_opt(args, "nutrition_source_date")
+                    .map(ToOwned::to_owned),
+                aliases: crate::food_mcp::string_list(args, "aliases")?,
+                unit_conversions: crate::food_mcp::conversions_arg(args)?,
             };
             let food = crate::nutrition::create_food(
                 &state.db,
@@ -2814,6 +2831,7 @@ async fn call_food_tool(
                 notes: patch_opt_str(args, "notes"),
                 is_favorite: args.get("is_favorite").and_then(Value::as_bool),
                 archived: args.get("archived").and_then(Value::as_bool),
+                nutrition_source_date: patch_opt_str(args, "nutrition_source_date"),
             };
             let food = crate::nutrition::update_food(
                 &state.db,
@@ -2874,7 +2892,16 @@ async fn call_food_tool(
                 .ok_or((-32602, "items array is required.".into()))?;
             let mut items = Vec::with_capacity(raw_items.len());
             for raw in raw_items {
-                let food_item_id = raw.get("food_item_id").and_then(Value::as_i64);
+                let food_item_id = match (
+                    raw.get("food_item_id").and_then(Value::as_i64),
+                    string_opt(raw, "food_ref"),
+                ) {
+                    (Some(id), _) => Some(id),
+                    (None, Some(food_ref)) => Some(
+                        crate::food_mcp::resolve_unique_food(state, user, food_ref, pet_id).await?,
+                    ),
+                    (None, None) => None,
+                };
                 let inline_snapshot = if food_item_id.is_none() {
                     let food_name = string(raw, "food_name")?;
                     Some(crate::nutrition::NutritionSnapshot {
@@ -2899,6 +2926,7 @@ async fn call_food_tool(
                             .to_owned(),
                         nutrition_source: string_opt(raw, "nutrition_source")
                             .map(ToOwned::to_owned),
+                        unit_conversions: Vec::new(),
                     })
                 } else {
                     None
@@ -2966,9 +2994,22 @@ async fn call_food_tool(
                 .entries
                 .iter()
                 .any(|e| matches!(e.calculation_status.as_str(), "unknown_amount" | "unknown_nutrition" | "incompatible_basis"));
+            let conversion_warnings: Vec<Value> = recorded
+                .entries
+                .iter()
+                .filter(|e| e.calculation_status == "incompatible_basis")
+                .map(|e| json!({
+                    "entry_id": e.id,
+                    "food": e.display_food_name(),
+                    "unit": e.consumed_unit,
+                    "note": e.calculation_note,
+                    "fix": "Ask the owner how much one unit weighs (e.g. pouch = 100 g, from the label), then set_food_unit_conversion and update_food_intake."
+                }))
+                .collect();
             Ok(json!({
                 "meal_group_id": recorded.meal_group_id,
                 "deduplicated": recorded.deduplicated,
+                "conversion_warnings": conversion_warnings,
                 "entries": recorded.entries,
                 "meal_kcal_subtotal": (meal_kcal_subtotal * 100.0).round() / 100.0,
                 "meal_has_missing_kcal": meal_has_missing_kcal,

@@ -103,15 +103,15 @@
   {# 2. Frequent foods one-tap logging #}
   {% if !frequent_foods.is_empty() %}
   <section class="plan-log">
-    <div class="side-label">QUICK LOG / FREQUENT FOODS</div>
+    <div class="side-label">QUICK LOG / {{ pet.name|upper }}’S USUAL &amp; RECENT FOODS</div>
     <h3>One-tap feeding or refusal</h3>
-    <p>Log a reusable household food for {{ selected_date }} with a single tap.</p>
+    <p>Log a library food for {{ selected_date }} with a single tap. Portions use the food’s saved unit conversion; without one, calories stay unknown.</p>
     <div class="food-quick-grid">
       {% for food in frequent_foods %}
       <article class="food-quick-card">
         <div class="food-quick-info">
-          <strong>{{ food.display_name() }}</strong>
-          <small>{{ food.basis_summary() }} · {{ food.nutrition_confidence }}</small>
+          <strong>{% if self.is_pet_favorite(food.id) %}★ {% endif %}{{ food.display_name() }}</strong>
+          <small>{{ food.basis_summary() }} · {{ food.nutrition_confidence }}{% if !food.conversions_label().is_empty() %} · {{ food.conversions_label() }}{% endif %}</small>
         </div>
         <div class="food-quick-actions">
           <form method="post" action="/food/entries" hx-post="/food/entries" hx-target="#food-tab" hx-swap="outerHTML">
@@ -157,6 +157,148 @@
     </div>
   </section>
   {% endif %}
+
+  {# 2b. Weigh-in / weigh-out feeding sessions #}
+  <section class="plan-log" id="feeding-sessions">
+    <div class="side-label">KITCHEN SCALE / WEIGH-IN &amp; WEIGH-OUT</div>
+    <h3>Feeding sessions</h3>
+    <p>Weigh the bowl with food, then weigh the leftovers before throwing them away. Nothing counts as eaten until a session is closed; shared bowls and mixed foods are never split by guesswork.</p>
+
+    {% for v in open_sessions %}
+    <article class="food-entry-row feeding-session-row" data-session="{{ v.session.id }}">
+      <div class="food-entry-main">
+        <div class="food-entry-meta">
+          <span class="type active">Open #{{ v.session.id }}</span>
+          {% match v.session.bowl_name %}{% when Some with (b) %}<span class="food-pill">{{ b }}</span>{% when None %}{% endmatch %}
+          <span class="food-pill">Tare: {% match v.session.tare_g %}{% when Some with (t) %}{{ t }} g ({% if v.session.tare_source == "saved_bowl" %}saved bowl weight{% else %}weighed now{% endif %}){% when None %}net readings only{% endmatch %}</span>
+        </div>
+        <h4>{{ v.food_names() }} · offered {{ v.offered_label() }} · at most {{ v.max_in_bowl_label() }} left</h4>
+        <ul class="feeding-measurements">
+          {% for m in v.measurements %}<li>{{ m.label() }} <small>{{ m.recorded_at.get(..16).unwrap_or(m.recorded_at.as_str()) }}</small></li>{% endfor %}
+        </ul>
+        {% match v.totals_error %}{% when Some with (e) %}<p class="auth-error">{{ e }}</p>{% when None %}{% endmatch %}
+        <form method="post" action="/food/sessions/{{ v.session.id }}/close" hx-post="/food/sessions/{{ v.session.id }}/close" hx-target="#food-tab" hx-swap="outerHTML" class="tracker-form">
+          <input type="hidden" name="pet_id" value="{{ pet.id }}">
+          <input type="hidden" name="selected_date" value="{{ selected_date }}">
+          <label>Leftover weight (g)<input required type="number" min="0" step="0.1" name="weight_g" inputmode="decimal" placeholder="e.g. 155"></label>
+          <label>Reading
+            <select name="reading_mode">
+              {% if v.session.tare_g.is_some() %}<option value="gross">Bowl + leftovers (gross)</option>{% endif %}
+              <option value="net">Leftovers only (net)</option>
+            </select>
+          </label>
+          <label>Leftovers were
+            <select name="disposition"><option value="discarded">Thrown away</option><option value="retained">Kept for later</option><option value="unknown">Unknown</option></select>
+          </label>
+          <label>Who ate from this bowl
+            <select name="attribution"><option value="single_pet">Only {{ pet.name }}</option><option value="shared_unattributed">Shared with another pet</option><option value="unknown">Not sure</option></select>
+          </label>
+          <button class="button primary full-width" type="submit">Weigh out &amp; close</button>
+        </form>
+        <details class="event-label-editor">
+          <summary>Check weight, top up or record a spill</summary>
+          <form method="post" action="/food/sessions/{{ v.session.id }}/measure" hx-post="/food/sessions/{{ v.session.id }}/measure" hx-target="#food-tab" hx-swap="outerHTML" class="tracker-form">
+            <input type="hidden" name="pet_id" value="{{ pet.id }}">
+            <input type="hidden" name="selected_date" value="{{ selected_date }}">
+            <input type="hidden" name="kind" value="interim">
+            <label>Check weight (g)<input required type="number" min="0" step="0.1" name="weight_g" inputmode="decimal"></label>
+            <label>Reading<select name="reading_mode">{% if v.session.tare_g.is_some() %}<option value="gross">Gross</option>{% endif %}<option value="net">Net</option></select></label>
+            <button class="button secondary full-width" type="submit">Save check (not counted twice)</button>
+          </form>
+          <form method="post" action="/food/sessions/{{ v.session.id }}/measure" hx-post="/food/sessions/{{ v.session.id }}/measure" hx-target="#food-tab" hx-swap="outerHTML" class="tracker-form">
+            <input type="hidden" name="pet_id" value="{{ pet.id }}">
+            <input type="hidden" name="selected_date" value="{{ selected_date }}">
+            <label>What happened<select name="kind"><option value="top_up">Added food (top-up)</option><option value="removed">Removed / spilled</option></select></label>
+            <label>Amount (g)<input required type="number" min="0.1" step="0.1" name="amount_g" inputmode="decimal"></label>
+            <label class="full-width">Top-up food <span class="field-hint">default: same food</span>
+              <select name="food_item_id"><option value="">Same food</option>{% for f in foods %}<option value="{{ f.id }}">{{ f.display_name() }}</option>{% endfor %}</select>
+            </label>
+            <button class="button secondary full-width" type="submit">Save</button>
+          </form>
+        </details>
+      </div>
+      <div class="food-entry-actions">
+        <form method="post" action="/food/sessions/{{ v.session.id }}/cancel" hx-post="/food/sessions/{{ v.session.id }}/cancel" hx-target="#food-tab" hx-swap="outerHTML">
+          <input type="hidden" name="pet_id" value="{{ pet.id }}">
+          <input type="hidden" name="selected_date" value="{{ selected_date }}">
+          <button class="quiet-action" type="submit">Cancel</button>
+        </form>
+      </div>
+    </article>
+    {% endfor %}
+
+    <details class="plan-add" {% if open_sessions.is_empty() %}open{% endif %}>
+      <summary><span class="structured-pulse">⚖</span><span><b>Weigh in a meal</b><small>Tare the bowl, add food, weigh</small></span></summary>
+      <form method="post" action="/food/sessions" hx-post="/food/sessions" hx-target="#food-tab" hx-swap="outerHTML" class="tracker-form">
+        <input type="hidden" name="pet_id" value="{{ pet.id }}">
+        <input type="hidden" name="selected_date" value="{{ selected_date }}">
+        <label class="full-width">Food
+          <select name="food_item_id"><option value="">— Or type a name below —</option>{% for f in foods %}<option value="{{ f.id }}">{{ f.display_name() }}</option>{% endfor %}</select>
+        </label>
+        <label class="full-width">Other food name <span class="field-hint">calories unknown</span><input maxlength="140" name="food_name"></label>
+        <label>Bowl
+          <select name="bowl_id"><option value="">No saved bowl</option>{% for b in bowls %}<option value="{{ b.id }}">{{ self.bowl_option_label(b) }}</option>{% endfor %}</select>
+        </label>
+        <label>Empty bowl
+          <select name="tare_mode"><option value="fresh">I weighed it now</option><option value="saved">Use the bowl’s saved weight</option><option value="none">Scale zeroed with bowl on</option></select>
+        </label>
+        <label>Empty bowl weight (g)<input type="number" min="0" step="0.1" name="tare_g" inputmode="decimal" placeholder="e.g. 125"></label>
+        <label>Bowl + food weight (g)<input required type="number" min="0" step="0.1" name="weight_g" inputmode="decimal" placeholder="e.g. 210"></label>
+        <label>Reading<select name="reading_mode"><option value="gross">Bowl + food (gross)</option><option value="net">Food only (net)</option></select></label>
+        <label class="food-check"><input type="checkbox" name="save_tare" value="1"> Save as this bowl’s empty weight</label>
+        <button class="button primary full-width" type="submit">Start session</button>
+      </form>
+    </details>
+
+    {% if !recent_sessions.is_empty() %}
+    <div class="vet-table-scroll">
+      <table class="vet-marker-table">
+        <caption>Recent weigh sessions</caption>
+        <thead><tr><th>Day</th><th>Food</th><th>Result</th><th></th></tr></thead>
+        <tbody>
+          {% for v in recent_sessions %}
+          <tr>
+            <td>{{ v.session.fed_on }}</td>
+            <td>{{ v.food_names() }}</td>
+            <td>{{ v.session.summary_label() }}</td>
+            <td>
+              <form method="post" action="/food/sessions/{{ v.session.id }}/reopen" hx-post="/food/sessions/{{ v.session.id }}/reopen" hx-target="#food-tab" hx-swap="outerHTML">
+                <input type="hidden" name="pet_id" value="{{ pet.id }}">
+                <input type="hidden" name="selected_date" value="{{ selected_date }}">
+                <button class="quiet-action" type="submit">Reopen</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    <details class="plan-add">
+      <summary><span class="structured-pulse">◌</span><span><b>Bowls</b><small>{{ bowls.len() }} saved · empty weights</small></span></summary>
+      {% for b in bowls %}
+      <form method="post" action="/food/bowls" hx-post="/food/bowls" hx-target="#food-tab" hx-swap="outerHTML" class="tracker-form">
+        <input type="hidden" name="pet_id" value="{{ pet.id }}">
+        <input type="hidden" name="selected_date" value="{{ selected_date }}">
+        <input type="hidden" name="bowl_id" value="{{ b.id }}">
+        <label>Name<input maxlength="80" name="name" value="{{ b.name }}"></label>
+        <label>Empty weight (g) <span class="field-hint">{{ b.tare_label() }}</span><input type="number" min="0" step="0.1" name="empty_weight_g" inputmode="decimal"></label>
+        <label class="full-width">Aliases <span class="field-hint">comma separated</span><input maxlength="400" name="aliases" value="{{ b.aliases.join(", ") }}"></label>
+        <button class="button secondary full-width" type="submit">Update bowl</button>
+      </form>
+      {% endfor %}
+      <form method="post" action="/food/bowls" hx-post="/food/bowls" hx-target="#food-tab" hx-swap="outerHTML" class="tracker-form">
+        <input type="hidden" name="pet_id" value="{{ pet.id }}">
+        <input type="hidden" name="selected_date" value="{{ selected_date }}">
+        <label>New bowl name<input required maxlength="80" name="name" placeholder="e.g. Blue ceramic bowl"></label>
+        <label>Empty weight (g) <span class="field-hint">optional</span><input type="number" min="0" step="0.1" name="empty_weight_g" inputmode="decimal"></label>
+        <label class="full-width">Aliases <span class="field-hint">comma separated</span><input maxlength="400" name="aliases" placeholder="blue bowl, cuenco azul"></label>
+        <label class="food-check"><input type="checkbox" name="assign_to_pet" value="1"> {{ pet.name }}’s bowl</label>
+        <button class="button secondary full-width" type="submit">Add bowl</button>
+      </form>
+    </details>
+  </section>
 
   {# 3. Quick manual food & refusal logging form #}
   <section class="plan-log">
@@ -462,6 +604,11 @@
           </select>
         </label>
         <label class="full-width">Nutrition source <span class="field-hint">optional</span><input maxlength="500" name="nutrition_source" placeholder="e.g. Royal Canin 85g pouch label, USDA FoodData Central"></label>
+        <label>Source date <span class="field-hint">optional</span><input type="date" name="nutrition_source_date"></label>
+        <label class="full-width">Aliases <span class="field-hint">comma separated, any language</span><input maxlength="600" name="aliases" placeholder="renal pouch, pollo renal"></label>
+        <label>Package / unit <span class="field-hint">optional</span><input maxlength="40" name="conversion_unit" placeholder="pouch, can, scoop"></label>
+        <label>1 unit weighs<input type="number" min="0.01" step="0.01" name="conversion_amount" placeholder="100"></label>
+        <label>Unit<select name="conversion_base_unit"><option value="g">g</option><option value="ml">ml</option></select></label>
         <label class="full-width food-check"><input type="checkbox" name="is_favorite" value="1"> Pin to frequent foods</label>
         <button class="button primary full-width" type="submit">Add to food catalogue</button>
       </form>
@@ -475,13 +622,54 @@
         <div>
           <strong>{{ f.display_name() }}</strong>
           <small>{{ f.category }} · {{ f.completeness }} · {{ f.basis_summary() }} · {{ f.nutrition_confidence }}{% match f.serving_size_value %}{% when Some with (sv) %} · 1 {{ f.serving_label.as_deref().unwrap_or("serving") }} = {{ sv }} {{ f.serving_size_unit.as_deref().unwrap_or("") }}{% when None %}{% endmatch %}</small>
-          {% match f.nutrition_source %}{% when Some with (src) %}<small class="food-source-line">Source: {{ src }}</small>{% when None %}{% endmatch %}
+          {% match f.nutrition_source %}{% when Some with (src) %}<small class="food-source-line">Source: {{ src }}{% match f.nutrition_source_date %}{% when Some with (d) %} ({{ d }}){% when None %}{% endmatch %}</small>{% when None %}{% endmatch %}
+          {% if !f.conversions_label().is_empty() %}<small class="food-source-line">{{ f.conversions_label() }}</small>{% endif %}
+          {% if !f.aliases.is_empty() %}<small class="food-source-line">Also called: {{ f.aliases_label() }}</small>{% endif %}
+          <small class="food-source-line">Version {{ f.version }}</small>
+          <details class="event-label-editor">
+            <summary>Aliases &amp; unit conversions</summary>
+            {% for a in f.aliases %}
+            <form method="post" action="/food/aliases/{{ a.id }}/delete" hx-post="/food/aliases/{{ a.id }}/delete" hx-target="#food-tab" hx-swap="outerHTML" class="food-inline-chip">
+              <input type="hidden" name="pet_id" value="{{ pet.id }}"><input type="hidden" name="selected_date" value="{{ selected_date }}">
+              <span class="food-pill">{{ a.alias }}{% if a.pet_id.is_some() %} (one pet){% endif %}</span><button class="quiet-action" type="submit" aria-label="Remove alias {{ a.alias }}">×</button>
+            </form>
+            {% endfor %}
+            <form method="post" action="/food/catalogue/{{ f.id }}/aliases" hx-post="/food/catalogue/{{ f.id }}/aliases" hx-target="#food-tab" hx-swap="outerHTML" class="tracker-form">
+              <input type="hidden" name="pet_id" value="{{ pet.id }}"><input type="hidden" name="selected_date" value="{{ selected_date }}">
+              <label>Alias<input required maxlength="120" name="alias" placeholder="her usual, pollo renal"></label>
+              <label class="food-check"><input type="checkbox" name="pet_scoped" value="1"> Only for {{ pet.name }}</label>
+              <button class="button secondary" type="submit">Add alias</button>
+            </form>
+            {% for c in f.unit_conversions %}
+            {% match c.id %}{% when Some with (cid) %}
+            <form method="post" action="/food/conversions/{{ cid }}/delete" hx-post="/food/conversions/{{ cid }}/delete" hx-target="#food-tab" hx-swap="outerHTML" class="food-inline-chip">
+              <input type="hidden" name="pet_id" value="{{ pet.id }}"><input type="hidden" name="selected_date" value="{{ selected_date }}">
+              <span class="food-pill">1 {{ c.unit }} = {{ c.amount }} {{ c.base_unit }}</span><button class="quiet-action" type="submit" aria-label="Remove conversion {{ c.unit }}">×</button>
+            </form>
+            {% when None %}{% endmatch %}
+            {% endfor %}
+            <form method="post" action="/food/catalogue/{{ f.id }}/conversions" hx-post="/food/catalogue/{{ f.id }}/conversions" hx-target="#food-tab" hx-swap="outerHTML" class="tracker-form">
+              <input type="hidden" name="pet_id" value="{{ pet.id }}"><input type="hidden" name="selected_date" value="{{ selected_date }}">
+              <label>Unit<input required maxlength="40" name="unit" placeholder="pouch"></label>
+              <label>1 unit =<input required type="number" min="0.01" step="0.01" name="amount" inputmode="decimal" placeholder="100"></label>
+              <label>In<select name="base_unit"><option value="g">g</option><option value="ml">ml</option></select></label>
+              <label>Source<input maxlength="300" name="source" placeholder="label / weighed"></label>
+              <button class="button secondary" type="submit">Save conversion</button>
+            </form>
+          </details>
         </div>
+        <div class="food-catalogue-actions">
+        <form method="post" action="/food/catalogue/{{ f.id }}/pet-favorite" hx-post="/food/catalogue/{{ f.id }}/pet-favorite" hx-target="#food-tab" hx-swap="outerHTML">
+          <input type="hidden" name="pet_id" value="{{ pet.id }}">
+          <input type="hidden" name="selected_date" value="{{ selected_date }}">
+          <button class="quiet-action" type="submit">{% if self.is_pet_favorite(f.id) %}♥ {{ pet.name }}’s usual{% else %}♡ Usual for {{ pet.name }}{% endif %}</button>
+        </form>
         <form method="post" action="/food/catalogue/{{ f.id }}/favorite" hx-post="/food/catalogue/{{ f.id }}/favorite" hx-target="#food-tab" hx-swap="outerHTML">
           <input type="hidden" name="pet_id" value="{{ pet.id }}">
           <input type="hidden" name="selected_date" value="{{ selected_date }}">
-          <button class="quiet-action" type="submit">{% if f.is_favorite %}★ Pinned{% else %}☆ Pin{% endif %}</button>
+          <button class="quiet-action" type="submit">{% if f.is_favorite %}★ Pinned (household){% else %}☆ Pin for household{% endif %}</button>
         </form>
+        </div>
       </article>
       {% endfor %}
     </div>

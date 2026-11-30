@@ -207,6 +207,34 @@ pub struct FoodItem {
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+    /// Catalogue version; bumped whenever nutrition, serving or conversion
+    /// facts change. Diary entries record the version they snapshotted.
+    #[serde(default = "default_version")]
+    pub version: i64,
+    /// Date the nutrition source (e.g. a label) was read, YYYY-MM-DD.
+    #[serde(default)]
+    pub nutrition_source_date: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<crate::food_library::FoodAlias>,
+    #[serde(default)]
+    pub unit_conversions: Vec<UnitConversion>,
+}
+
+fn default_version() -> i64 {
+    1
+}
+
+/// An owner-defined conversion for one food: `1 unit = amount base_unit`
+/// (e.g. 1 pouch = 100 g). Never assumed; only used when explicitly saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnitConversion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    pub unit: String,
+    pub amount: f64,
+    pub base_unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl FoodItem {
@@ -243,6 +271,9 @@ impl FoodItem {
         {
             return label.to_owned();
         }
+        if let Some(conv) = self.unit_conversions.first() {
+            return conv.unit.clone();
+        }
         match self.nutrition_basis.as_deref() {
             Some("per_100ml") => "ml".to_owned(),
             Some("per_serving") => "serving".to_owned(),
@@ -269,11 +300,47 @@ impl FoodItem {
             moisture_pct: self.moisture_pct,
             nutrition_confidence: self.nutrition_confidence.clone(),
             nutrition_source: self.nutrition_source.clone(),
+            unit_conversions: self
+                .unit_conversions
+                .iter()
+                .map(|c| UnitConversion {
+                    id: None,
+                    ..c.clone()
+                })
+                .collect(),
         }
+    }
+
+    pub fn conversions_label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let (Some(sv), Some(su)) = (self.serving_size_value, self.serving_size_unit.as_deref()) {
+            parts.push(format!(
+                "1 {} = {} {su}",
+                self.serving_label.as_deref().unwrap_or("serving"),
+                fmt_num(sv)
+            ));
+        }
+        for c in &self.unit_conversions {
+            parts.push(format!(
+                "1 {} = {} {}",
+                c.unit,
+                fmt_num(c.amount),
+                c.base_unit
+            ));
+        }
+        parts.join(" · ")
+    }
+
+    pub fn aliases_label(&self) -> String {
+        self.aliases
+            .iter()
+            .map(|a| a.alias.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NutritionSnapshot {
     pub food_name: String,
     pub brand: Option<String>,
@@ -292,6 +359,9 @@ pub struct NutritionSnapshot {
     pub moisture_pct: Option<f64>,
     pub nutrition_confidence: String,
     pub nutrition_source: Option<String>,
+    /// Explicit owner-defined unit conversions captured at recording time.
+    #[serde(default)]
+    pub unit_conversions: Vec<UnitConversion>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -328,6 +398,14 @@ pub struct FoodDiaryEntry {
     pub computed_sodium_mg: Option<f64>,
     pub calculation_status: String,
     pub calculation_note: Option<String>,
+    /// Catalogue version the snapshot was taken from (None for ad-hoc foods).
+    pub food_item_version: Option<i64>,
+    /// Consumed quantity resolved deterministically to grams or ml, when an
+    /// explicit conversion exists. Never guessed.
+    pub resolved_amount: Option<f64>,
+    pub resolved_unit: Option<String>,
+    /// Weigh-in/weigh-out feeding session that produced this entry, if any.
+    pub feeding_session_id: Option<i64>,
 }
 
 impl FoodDiaryEntry {
@@ -383,7 +461,18 @@ impl FoodDiaryEntry {
     pub fn amount_label(&self) -> String {
         let approx = if self.is_approximate { "~" } else { "" };
         match (self.consumed_amount, self.consumed_unit.as_deref()) {
-            (Some(val), Some(unit)) => format!("{approx}{} {unit}", fmt_num(val)),
+            (Some(val), Some(unit)) => {
+                match (self.resolved_amount, self.resolved_unit.as_deref()) {
+                    (Some(r), Some(ru)) if ru != unit => {
+                        format!(
+                            "{approx}{} {unit} (= {approx}{} {ru})",
+                            fmt_num(val),
+                            fmt_num(r)
+                        )
+                    }
+                    _ => format!("{approx}{} {unit}", fmt_num(val)),
+                }
+            }
             (Some(val), None) => format!("{approx}{}", fmt_num(val)),
             (None, _) => match (self.offered_amount, self.offered_unit.as_deref()) {
                 (Some(val), Some(unit)) if self.intake_status == "refused" => {
@@ -471,6 +560,11 @@ pub struct NewFoodItem {
     pub nutrition_source: Option<String>,
     pub notes: Option<String>,
     pub is_favorite: bool,
+    pub nutrition_source_date: Option<String>,
+    /// Optional household-wide aliases saved with the food.
+    pub aliases: Vec<String>,
+    /// Optional explicit unit conversions (e.g. 1 pouch = 100 g).
+    pub unit_conversions: Vec<UnitConversion>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -496,6 +590,7 @@ pub struct FoodItemPatch {
     pub notes: Option<Option<String>>,
     pub is_favorite: Option<bool>,
     pub archived: Option<bool>,
+    pub nutrition_source_date: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -632,6 +727,95 @@ fn serving_unit_matches_label(unit_norm: &str, serving_label: Option<&str>) -> b
     false
 }
 
+fn is_physical_unit(unit_norm: &str) -> bool {
+    matches!(
+        unit_to_base(unit_norm),
+        Some((
+            UnitKind::MassGrams | UnitKind::VolumeMl | UnitKind::DryMatterGrams,
+            _
+        ))
+    )
+}
+
+/// Finds an explicit saved conversion for a non-physical unit (pouch, can,
+/// scoop, piece, ...). A food's own per-serving unit keeps its direct meaning.
+fn explicit_conversion<'a>(
+    unit_norm: &str,
+    basis: &str,
+    snapshot: &'a NutritionSnapshot,
+) -> Option<&'a UnitConversion> {
+    if is_physical_unit(unit_norm) {
+        return None;
+    }
+    if basis == "per_serving"
+        && serving_unit_matches_label(unit_norm, snapshot.serving_label.as_deref())
+    {
+        return None;
+    }
+    snapshot
+        .unit_conversions
+        .iter()
+        .find(|c| normalize_unit(&c.unit) == unit_norm)
+}
+
+/// Resolves a quantity to grams or millilitres using only built-in physical
+/// units, explicit saved conversions or the food's recorded serving size.
+/// Returns None when no explicit conversion exists (never guesses).
+pub fn resolve_quantity(
+    amount: Option<f64>,
+    unit: Option<&str>,
+    snapshot: &NutritionSnapshot,
+) -> Option<(f64, &'static str)> {
+    let (amount, unit) = (amount?, unit?);
+    if !amount.is_finite() || amount < 0.0 {
+        return None;
+    }
+    let unit_norm = normalize_unit(unit);
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let physical = |amount: f64, unit_norm: &str| match unit_to_base(unit_norm) {
+        Some((UnitKind::MassGrams, f)) => Some((round2(amount * f), "g")),
+        Some((UnitKind::VolumeMl, f)) => Some((round2(amount * f), "ml")),
+        _ => None,
+    };
+    if let Some(found) = physical(amount, &unit_norm) {
+        return Some(found);
+    }
+    if let Some(conv) = snapshot
+        .unit_conversions
+        .iter()
+        .find(|c| normalize_unit(&c.unit) == unit_norm)
+    {
+        return physical(amount * conv.amount, &normalize_unit(&conv.base_unit));
+    }
+    if serving_unit_matches_label(&unit_norm, snapshot.serving_label.as_deref())
+        && let (Some(sv), Some(su)) = (
+            snapshot.serving_size_value,
+            snapshot.serving_size_unit.as_deref(),
+        )
+        && sv.is_finite()
+        && sv > 0.0
+    {
+        return physical(amount * sv, &normalize_unit(su));
+    }
+    None
+}
+
+/// Normalises a conversion unit name; rejects physical units, which already
+/// convert deterministically.
+pub fn normalize_conversion_unit(raw: &str) -> Result<String> {
+    let unit = normalize_unit(&bounded(raw, 40, "unit")?);
+    if is_physical_unit(&unit) {
+        return Err(anyhow!(
+            "'{raw}' is already a standard unit; conversions are for units like pouch, can, scoop or piece."
+        ));
+    }
+    Ok(unit)
+}
+
+pub fn normalize_unit_public(raw: &str) -> String {
+    normalize_unit(raw)
+}
+
 /// Deterministic calculation of energy and nutrients for one feeding entry.
 /// Never invents missing nutritional values, never assumes universal serving
 /// sizes, and never silently mixes incompatible measurement bases.
@@ -738,7 +922,23 @@ pub fn compute_entry_nutrition(
         };
     }
 
-    let unit_norm = normalize_unit(raw_unit);
+    let mut note_parts: Vec<String> = Vec::new();
+    let mut unit_norm = normalize_unit(raw_unit);
+    let mut amount = amount;
+    if let Some(conv) = explicit_conversion(&unit_norm, basis, snapshot) {
+        note_parts.push(format!(
+            "Converted {} {} to {} {} using the saved conversion (1 {} = {} {}).",
+            fmt_num(amount),
+            conv.unit,
+            fmt_num(amount * conv.amount),
+            conv.base_unit,
+            conv.unit,
+            fmt_num(conv.amount),
+            conv.base_unit
+        ));
+        amount *= conv.amount;
+        unit_norm = conv.base_unit.clone();
+    }
     let Some((unit_kind, unit_factor)) = unit_to_base(&unit_norm) else {
         return ComputedNutrition {
             kcal: None,
@@ -754,7 +954,6 @@ pub fn compute_entry_nutrition(
     };
 
     // Determine multiplier against the snapshot's nutrition_basis.
-    let mut note_parts: Vec<String> = Vec::new();
     let multiplier: Result<f64, String> = match basis {
         "per_100g" => match unit_kind {
             UnitKind::MassGrams => Ok((amount * unit_factor) / 100.0),
@@ -1985,7 +2184,7 @@ async fn audit(
     Ok(())
 }
 
-fn food_item_from_row(row: QueryResult) -> Result<FoodItem> {
+pub(crate) fn food_item_from_row(row: QueryResult) -> Result<FoodItem> {
     let fav: i64 = row.try_get("", "is_favorite")?;
     let arch: i64 = row.try_get("", "archived")?;
     Ok(FoodItem {
@@ -2015,6 +2214,10 @@ fn food_item_from_row(row: QueryResult) -> Result<FoodItem> {
         created_by: row.try_get("", "created_by")?,
         created_at: row.try_get("", "created_at")?,
         updated_at: row.try_get("", "updated_at")?,
+        version: row.try_get::<Option<i64>>("", "version")?.unwrap_or(1),
+        nutrition_source_date: row.try_get("", "nutrition_source_date")?,
+        aliases: Vec::new(),
+        unit_conversions: Vec::new(),
     })
 }
 
@@ -2063,6 +2266,10 @@ pub(crate) fn diary_entry_from_row(row: QueryResult) -> Result<FoodDiaryEntry> {
             moisture_pct: row.try_get("", "snapshot_moisture_pct")?,
             nutrition_confidence: row.try_get("", "snapshot_nutrition_confidence")?,
             nutrition_source: row.try_get("", "snapshot_nutrition_source")?,
+            unit_conversions: row
+                .try_get::<Option<String>>("", "snapshot_unit_conversions_json")?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
         },
         computed_kcal: row.try_get("", "computed_kcal")?,
         computed_protein_g: row.try_get("", "computed_protein_g")?,
@@ -2071,6 +2278,10 @@ pub(crate) fn diary_entry_from_row(row: QueryResult) -> Result<FoodDiaryEntry> {
         computed_sodium_mg: row.try_get("", "computed_sodium_mg")?,
         calculation_status: row.try_get("", "calculation_status")?,
         calculation_note: row.try_get("", "calculation_note")?,
+        food_item_version: row.try_get("", "food_item_version")?,
+        resolved_amount: row.try_get("", "resolved_amount")?,
+        resolved_unit: row.try_get("", "resolved_unit")?,
+        feeding_session_id: row.try_get("", "feeding_session_id")?,
     })
 }
 
@@ -2127,11 +2338,13 @@ pub async fn list_foods(
     if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
         let pattern = format!("%{}%", q.to_ascii_lowercase());
         sql.push_str(
-            " AND (LOWER(name) LIKE ? OR LOWER(COALESCE(brand,'')) LIKE ? OR LOWER(COALESCE(variant,'')) LIKE ?)",
+            " AND (LOWER(name) LIKE ? OR LOWER(COALESCE(brand,'')) LIKE ? OR LOWER(COALESCE(variant,'')) LIKE ? OR id IN (SELECT food_item_id FROM food_aliases WHERE household_id=? AND alias_norm LIKE ?))",
         );
         values.push(pattern.clone().into());
         values.push(pattern.clone().into());
         values.push(pattern.into());
+        values.push(household_id.into());
+        values.push(format!("%{}%", crate::food_library::normalize_alias(q)).into());
     }
     sql.push_str(" ORDER BY is_favorite DESC, name ASC, id ASC LIMIT ?");
     values.push(limit.clamp(1, 200).into());
@@ -2143,7 +2356,34 @@ pub async fn list_foods(
             values,
         ))
         .await?;
-    rows.into_iter().map(food_item_from_row).collect()
+    let mut foods = rows
+        .into_iter()
+        .map(food_item_from_row)
+        .collect::<Result<Vec<_>>>()?;
+    crate::food_library::hydrate(db, household_id, &mut foods).await?;
+    Ok(foods)
+}
+
+/// Loads one household food with its aliases and conversions on any
+/// connection or transaction.
+pub(crate) async fn get_food_in<C: ConnectionTrait>(
+    conn: &C,
+    household_id: i64,
+    food_id: i64,
+) -> Result<Option<FoodItem>> {
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT * FROM food_items WHERE household_id=? AND id=?",
+            [household_id.into(), food_id.into()],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let mut foods = vec![food_item_from_row(row)?];
+    crate::food_library::hydrate(conn, household_id, &mut foods).await?;
+    Ok(foods.pop())
 }
 
 pub async fn get_food(
@@ -2151,14 +2391,21 @@ pub async fn get_food(
     household_id: i64,
     food_id: i64,
 ) -> Result<Option<FoodItem>> {
-    let row = db
-        .query_one(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "SELECT * FROM food_items WHERE household_id=? AND id=?",
-            [household_id.into(), food_id.into()],
-        ))
-        .await?;
-    row.map(food_item_from_row).transpose()
+    get_food_in(db, household_id, food_id).await
+}
+
+fn validate_source_date(raw: Option<&str>) -> Result<Option<String>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(v) => {
+            let date = NaiveDate::parse_from_str(v, "%Y-%m-%d")
+                .map_err(|_| anyhow!("nutrition_source_date must be YYYY-MM-DD."))?;
+            if date > Utc::now().date_naive() + Duration::days(1) {
+                return Err(anyhow!("nutrition_source_date cannot be in the future."));
+            }
+            Ok(Some(date.format("%Y-%m-%d").to_string()))
+        }
+    }
 }
 
 pub async fn create_food(
@@ -2193,6 +2440,10 @@ pub async fn create_food(
     let nutrition_basis = bounded_opt(input.nutrition_basis.as_deref(), 30, "nutrition_basis")?;
     let nutrition_source = bounded_opt(input.nutrition_source.as_deref(), 500, "nutrition_source")?;
     let notes = bounded_opt(input.notes.as_deref(), 1000, "notes")?;
+    let nutrition_source_date = validate_source_date(input.nutrition_source_date.as_deref())?;
+    for conv in &input.unit_conversions {
+        crate::food_library::validate_conversion(&conv.unit, conv.amount, &conv.base_unit)?;
+    }
 
     let has_any_nutrient = input.kcal_per_basis.is_some()
         || input.protein_g.is_some()
@@ -2236,8 +2487,8 @@ pub async fn create_food(
                 serving_size_value,serving_size_unit,serving_label,
                 nutrition_basis,kcal_per_basis,protein_g,fat_g,phosphorus_mg,sodium_mg,moisture_pct,
                 nutrition_confidence,nutrition_source,notes,is_favorite,archived,
-                created_by,created_at,updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?) RETURNING *"#,
+                created_by,created_at,updated_at,version,nutrition_source_date
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,1,?) RETURNING *"#,
             [
                 household_id.into(),
                 name.clone().into(),
@@ -2263,11 +2514,24 @@ pub async fn create_food(
                 actor.into(),
                 now.clone().into(),
                 now.clone().into(),
+                nutrition_source_date.into(),
             ],
         ))
         .await?
         .ok_or_else(|| anyhow!("failed to insert food item"))?;
-    let item = food_item_from_row(row)?;
+    let created_id = food_item_from_row(row)?.id;
+    for alias in &input.aliases {
+        crate::food_library::add_alias_in(&tx, household_id, actor, created_id, alias, None, None)
+            .await?;
+    }
+    for conv in &input.unit_conversions {
+        crate::food_library::upsert_conversion_in(&tx, household_id, actor, created_id, conv)
+            .await?;
+    }
+    let item = get_food_in(&tx, household_id, created_id)
+        .await?
+        .ok_or_else(|| anyhow!("failed to load created food"))?;
+    crate::food_library::record_version_in(&tx, household_id, actor, &item, "created").await?;
     audit(
         &tx,
         household_id,
@@ -2355,6 +2619,10 @@ pub async fn update_food(
     };
     let is_favorite = patch.is_favorite.unwrap_or(existing.is_favorite);
     let archived = patch.archived.unwrap_or(existing.archived);
+    let nutrition_source_date = match patch.nutrition_source_date {
+        Some(v) => validate_source_date(v.as_deref())?,
+        None => existing.nutrition_source_date.clone(),
+    };
 
     validate_nutrition_fields(
         serving_size_value,
@@ -2378,7 +2646,8 @@ pub async fn update_food(
                 name=?,brand=?,variant=?,category=?,food_form=?,completeness=?,
                 serving_size_value=?,serving_size_unit=?,serving_label=?,
                 nutrition_basis=?,kcal_per_basis=?,protein_g=?,fat_g=?,phosphorus_mg=?,sodium_mg=?,moisture_pct=?,
-                nutrition_confidence=?,nutrition_source=?,notes=?,is_favorite=?,archived=?,updated_at=?
+                nutrition_confidence=?,nutrition_source=?,notes=?,is_favorite=?,archived=?,updated_at=?,
+                nutrition_source_date=?
                WHERE household_id=? AND id=? RETURNING *"#,
             [
                 name.into(),
@@ -2403,6 +2672,7 @@ pub async fn update_food(
                 i64::from(is_favorite).into(),
                 i64::from(archived).into(),
                 now.clone().into(),
+                nutrition_source_date.into(),
                 household_id.into(),
                 food_id.into(),
             ],
@@ -2411,12 +2681,29 @@ pub async fn update_food(
     let Some(row) = row else {
         return Ok(None);
     };
-    let updated = food_item_from_row(row)?;
+    let _ = food_item_from_row(row)?;
+    let mut updated = get_food_in(&tx, household_id, food_id)
+        .await?
+        .ok_or_else(|| anyhow!("failed to load updated food"))?;
+    if updated.to_snapshot() != existing.to_snapshot()
+        || updated.nutrition_source_date != existing.nutrition_source_date
+    {
+        updated = crate::food_library::bump_version_in(
+            &tx,
+            household_id,
+            actor,
+            food_id,
+            "catalogue facts updated",
+        )
+        .await?;
+    }
     let detail = serde_json::json!({
         "before_kcal": existing.kcal_per_basis,
         "after_kcal": updated.kcal_per_basis,
         "before_basis": existing.nutrition_basis,
         "after_basis": updated.nutrition_basis,
+        "before_version": existing.version,
+        "after_version": updated.version,
     })
     .to_string();
     audit(
@@ -2432,38 +2719,6 @@ pub async fn update_food(
     .await?;
     tx.commit().await?;
     Ok(Some(updated))
-}
-
-/// Returns the most frequently logged (and favourited) household foods for a pet
-/// so owners can log common meals in one tap.
-pub async fn list_frequent_foods(
-    db: &DatabaseConnection,
-    household_id: i64,
-    pet_id: i64,
-    limit: u64,
-) -> Result<Vec<FoodItem>> {
-    let rows = db
-        .query_all(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            r#"SELECT f.*, COUNT(e.id) AS usage_count
-               FROM food_items f
-               LEFT JOIN food_diary_entries e
-                 ON e.food_item_id = f.id
-                 AND e.household_id = f.household_id
-                 AND e.pet_id = ?
-                 AND e.status = 'active'
-               WHERE f.household_id = ? AND f.archived = 0
-               GROUP BY f.id
-               ORDER BY f.is_favorite DESC, usage_count DESC, f.name ASC
-               LIMIT ?"#,
-            [
-                pet_id.into(),
-                household_id.into(),
-                limit.clamp(1, 30).into(),
-            ],
-        ))
-        .await?;
-    rows.into_iter().map(food_item_from_row).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2561,253 +2816,21 @@ pub async fn record_meal_entries(
     let tx = db.begin().await?;
     let mut created = Vec::with_capacity(items.len());
     let mut created_ids = Vec::with_capacity(items.len());
+    let ctx = EntryContext {
+        household_id,
+        pet_id,
+        actor,
+        source,
+        fed_on: fed_on.clone(),
+        fed_at: fed_at_clean.clone(),
+        fed_time_precision,
+        meal_label: meal_label.clone(),
+        meal_group_id: meal_group_id.clone(),
+        now: now.clone(),
+    };
 
     for item in items {
-        let intake_status = one_of(
-            item.intake_status.trim(),
-            ALLOWED_INTAKE_STATUS,
-            "intake_status",
-        )?;
-        let appetite = match item
-            .appetite
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(a) => Some(one_of(a, ALLOWED_APPETITE, "appetite")?.to_owned()),
-            None => (intake_status == "refused").then(|| "refused".to_owned()),
-        };
-        let offered_amount =
-            check_non_negative(item.offered_amount, MAX_QUANTITY, "offered_amount")?;
-        let offered_unit = bounded_opt(item.offered_unit.as_deref(), 40, "offered_unit")?
-            .map(|u| normalize_unit(&u));
-        if offered_amount.is_some() && offered_unit.is_none() {
-            return Err(anyhow!(
-                "offered_unit is required when offered_amount is provided."
-            ));
-        }
-
-        let mut consumed_amount =
-            check_non_negative(item.consumed_amount, MAX_QUANTITY, "consumed_amount")?;
-        let mut consumed_unit = bounded_opt(item.consumed_unit.as_deref(), 40, "consumed_unit")?
-            .map(|u| normalize_unit(&u));
-
-        match intake_status {
-            "consumed_all" => {
-                if consumed_amount.is_none() && offered_amount.is_some() {
-                    consumed_amount = offered_amount;
-                    consumed_unit = offered_unit.clone();
-                }
-                if let Some(v) = consumed_amount
-                    && v <= 0.0
-                {
-                    return Err(anyhow!(
-                        "consumed_amount must be > 0 for consumed_all; use 'refused' for 0 eaten."
-                    ));
-                }
-            }
-            "consumed_partial" => {
-                if let Some(v) = consumed_amount
-                    && v <= 0.0
-                {
-                    return Err(anyhow!(
-                        "consumed_amount must be > 0 for consumed_partial; use 'refused' for 0 eaten."
-                    ));
-                }
-            }
-            "refused" => {
-                if let Some(v) = consumed_amount
-                    && v > 0.0
-                {
-                    return Err(anyhow!(
-                        "consumed_amount cannot be > 0 when intake_status is 'refused'."
-                    ));
-                }
-                consumed_amount = Some(0.0);
-                if consumed_unit.is_none() {
-                    consumed_unit = offered_unit.clone();
-                }
-            }
-            "consumed_unknown_amount" | "not_offered" => {
-                consumed_amount = None;
-                consumed_unit = None;
-            }
-            _ => {}
-        }
-
-        if consumed_amount.is_some() && intake_status != "refused" && consumed_unit.is_none() {
-            return Err(anyhow!(
-                "consumed_unit is required when consumed_amount is provided."
-            ));
-        }
-
-        let wording = bounded(&item.original_wording, 2000, "original_wording")?;
-        let preparation = bounded_opt(item.preparation.as_deref(), 200, "preparation")?;
-        let notes = bounded_opt(item.notes.as_deref(), 1000, "notes")?;
-
-        // Resolve food snapshot: from household catalogue item or ad-hoc snapshot.
-        let (resolved_food_id, snapshot) = if let Some(fid) = item.food_item_id {
-            let row = tx
-                .query_one(Statement::from_sql_and_values(
-                    DbBackend::Sqlite,
-                    "SELECT * FROM food_items WHERE household_id=? AND id=?",
-                    [household_id.into(), fid.into()],
-                ))
-                .await?
-                .ok_or_else(|| anyhow!("Food item #{fid} not found in this household."))?;
-            let food = food_item_from_row(row)?;
-            (Some(food.id), food.to_snapshot())
-        } else if let Some(mut snap) = item.inline_snapshot {
-            snap.food_name = bounded(&snap.food_name, 140, "food_name")?;
-            snap.brand = bounded_opt(snap.brand.as_deref(), 100, "brand")?;
-            snap.variant = bounded_opt(snap.variant.as_deref(), 120, "variant")?;
-            snap.serving_size_unit =
-                bounded_opt(snap.serving_size_unit.as_deref(), 30, "serving_size_unit")?
-                    .map(|u| normalize_unit(&u));
-            snap.serving_label = bounded_opt(snap.serving_label.as_deref(), 40, "serving_label")?
-                .map(|u| normalize_unit(&u));
-            snap.nutrition_basis =
-                bounded_opt(snap.nutrition_basis.as_deref(), 30, "nutrition_basis")?;
-            snap.nutrition_source =
-                bounded_opt(snap.nutrition_source.as_deref(), 500, "nutrition_source")?;
-            if let Some(cat) = snap.category.as_deref() {
-                one_of(cat, ALLOWED_CATEGORIES, "category")?;
-            }
-            if let Some(comp) = snap.completeness.as_deref() {
-                one_of(comp, ALLOWED_COMPLETENESS, "completeness")?;
-            }
-            let has_nutr = snap.kcal_per_basis.is_some()
-                || snap.protein_g.is_some()
-                || snap.fat_g.is_some()
-                || snap.phosphorus_mg.is_some()
-                || snap.sodium_mg.is_some();
-            if snap.nutrition_confidence.trim().is_empty() {
-                snap.nutrition_confidence = if has_nutr {
-                    "estimated".into()
-                } else {
-                    "unknown".into()
-                };
-            }
-            validate_nutrition_fields(
-                snap.serving_size_value,
-                snap.serving_size_unit.as_deref(),
-                snap.nutrition_basis.as_deref(),
-                snap.kcal_per_basis,
-                snap.protein_g,
-                snap.fat_g,
-                snap.phosphorus_mg,
-                snap.sodium_mg,
-                snap.moisture_pct,
-                &snap.nutrition_confidence,
-            )?;
-            (None, snap)
-        } else {
-            return Err(anyhow!(
-                "Each item requires either food_item_id or food_name."
-            ));
-        };
-
-        let computed = compute_entry_nutrition(
-            intake_status,
-            consumed_amount,
-            consumed_unit.as_deref(),
-            item.is_approximate,
-            &snapshot,
-        );
-
-        let row = tx
-            .query_one(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                r#"INSERT INTO food_diary_entries(
-                    household_id,pet_id,food_item_id,meal_group_id,status,
-                    intake_status,appetite,
-                    offered_amount,offered_unit,consumed_amount,consumed_unit,is_approximate,
-                    fed_on,fed_at,fed_time_precision,meal_label,preparation,
-                    original_wording,notes,source,recorded_by,recorded_at,updated_at,
-                    snapshot_food_name,snapshot_brand,snapshot_variant,snapshot_category,snapshot_completeness,
-                    snapshot_serving_size_value,snapshot_serving_size_unit,snapshot_serving_label,
-                    snapshot_nutrition_basis,snapshot_kcal_per_basis,snapshot_protein_g,snapshot_fat_g,
-                    snapshot_phosphorus_mg,snapshot_sodium_mg,snapshot_moisture_pct,
-                    snapshot_nutrition_confidence,snapshot_nutrition_source,
-                    computed_kcal,computed_protein_g,computed_fat_g,computed_phosphorus_mg,computed_sodium_mg,
-                    calculation_status,calculation_note
-                ) VALUES (
-                    ?,?,?,?,'active',
-                    ?,?,
-                    ?,?,?,?,?,
-                    ?,?,?,?,?,
-                    ?,?,?,?,?,?,
-                    ?,?,?,?,?,
-                    ?,?,?,
-                    ?,?,?,?,
-                    ?,?,?,
-                    ?,?,
-                    ?,?,?,?,?,
-                    ?,?
-                ) RETURNING *"#,
-                [
-                    household_id.into(),
-                    pet_id.into(),
-                    resolved_food_id.into(),
-                    meal_group_id.clone().into(),
-                    intake_status.into(),
-                    appetite.into(),
-                    offered_amount.into(),
-                    offered_unit.into(),
-                    consumed_amount.into(),
-                    consumed_unit.into(),
-                    i64::from(item.is_approximate).into(),
-                    fed_on.clone().into(),
-                    fed_at_clean.clone().into(),
-                    fed_time_precision.into(),
-                    meal_label.clone().into(),
-                    preparation.into(),
-                    wording.clone().into(),
-                    notes.into(),
-                    source.into(),
-                    actor.into(),
-                    now.clone().into(),
-                    now.clone().into(),
-                    snapshot.food_name.into(),
-                    snapshot.brand.into(),
-                    snapshot.variant.into(),
-                    snapshot.category.into(),
-                    snapshot.completeness.into(),
-                    snapshot.serving_size_value.into(),
-                    snapshot.serving_size_unit.into(),
-                    snapshot.serving_label.into(),
-                    snapshot.nutrition_basis.into(),
-                    snapshot.kcal_per_basis.into(),
-                    snapshot.protein_g.into(),
-                    snapshot.fat_g.into(),
-                    snapshot.phosphorus_mg.into(),
-                    snapshot.sodium_mg.into(),
-                    snapshot.moisture_pct.into(),
-                    snapshot.nutrition_confidence.into(),
-                    snapshot.nutrition_source.into(),
-                    computed.kcal.into(),
-                    computed.protein_g.into(),
-                    computed.fat_g.into(),
-                    computed.phosphorus_mg.into(),
-                    computed.sodium_mg.into(),
-                    computed.calculation_status.into(),
-                    computed.calculation_note.into(),
-                ],
-            ))
-            .await?
-            .ok_or_else(|| anyhow!("failed to insert food diary entry"))?;
-        let entry = diary_entry_from_row(row)?;
-        audit(
-            &tx,
-            household_id,
-            actor,
-            "food_entry.created",
-            "food_diary_entry",
-            entry.id,
-            &wording,
-            &now,
-        )
-        .await?;
+        let entry = insert_entry_in(&tx, &ctx, item, None).await?;
         created_ids.push(entry.id);
         created.push(entry);
     }
@@ -2835,6 +2858,298 @@ pub async fn record_meal_entries(
         deduplicated: false,
         entries: created,
     })
+}
+
+/// Context shared by every diary entry written in one meal or session close.
+pub(crate) struct EntryContext<'a> {
+    pub household_id: i64,
+    pub pet_id: i64,
+    pub actor: &'a str,
+    pub source: &'a str,
+    pub fed_on: String,
+    pub fed_at: Option<String>,
+    pub fed_time_precision: &'a str,
+    pub meal_label: Option<String>,
+    pub meal_group_id: String,
+    pub now: String,
+}
+
+/// Validates and inserts one diary entry inside a transaction, snapshotting
+/// the catalogue food (with its explicit conversions and version).
+pub(crate) async fn insert_entry_in(
+    tx: &sea_orm::DatabaseTransaction,
+    ctx: &EntryContext<'_>,
+    item: NewFoodIntakeItem,
+    feeding_session_id: Option<i64>,
+) -> Result<FoodDiaryEntry> {
+    let household_id = ctx.household_id;
+    let pet_id = ctx.pet_id;
+    let actor = ctx.actor;
+    let source = ctx.source;
+    let fed_on = &ctx.fed_on;
+    let fed_at_clean = &ctx.fed_at;
+    let fed_time_precision = ctx.fed_time_precision;
+    let meal_label = &ctx.meal_label;
+    let meal_group_id = &ctx.meal_group_id;
+    let now = &ctx.now;
+    let intake_status = one_of(
+        item.intake_status.trim(),
+        ALLOWED_INTAKE_STATUS,
+        "intake_status",
+    )?;
+    let appetite = match item
+        .appetite
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(a) => Some(one_of(a, ALLOWED_APPETITE, "appetite")?.to_owned()),
+        None => (intake_status == "refused").then(|| "refused".to_owned()),
+    };
+    let offered_amount = check_non_negative(item.offered_amount, MAX_QUANTITY, "offered_amount")?;
+    let offered_unit =
+        bounded_opt(item.offered_unit.as_deref(), 40, "offered_unit")?.map(|u| normalize_unit(&u));
+    if offered_amount.is_some() && offered_unit.is_none() {
+        return Err(anyhow!(
+            "offered_unit is required when offered_amount is provided."
+        ));
+    }
+
+    let mut consumed_amount =
+        check_non_negative(item.consumed_amount, MAX_QUANTITY, "consumed_amount")?;
+    let mut consumed_unit = bounded_opt(item.consumed_unit.as_deref(), 40, "consumed_unit")?
+        .map(|u| normalize_unit(&u));
+
+    match intake_status {
+        "consumed_all" => {
+            if consumed_amount.is_none() && offered_amount.is_some() {
+                consumed_amount = offered_amount;
+                consumed_unit = offered_unit.clone();
+            }
+            if let Some(v) = consumed_amount
+                && v <= 0.0
+            {
+                return Err(anyhow!(
+                    "consumed_amount must be > 0 for consumed_all; use 'refused' for 0 eaten."
+                ));
+            }
+        }
+        "consumed_partial" => {
+            if let Some(v) = consumed_amount
+                && v <= 0.0
+            {
+                return Err(anyhow!(
+                    "consumed_amount must be > 0 for consumed_partial; use 'refused' for 0 eaten."
+                ));
+            }
+        }
+        "refused" => {
+            if let Some(v) = consumed_amount
+                && v > 0.0
+            {
+                return Err(anyhow!(
+                    "consumed_amount cannot be > 0 when intake_status is 'refused'."
+                ));
+            }
+            consumed_amount = Some(0.0);
+            if consumed_unit.is_none() {
+                consumed_unit = offered_unit.clone();
+            }
+        }
+        "consumed_unknown_amount" | "not_offered" => {
+            consumed_amount = None;
+            consumed_unit = None;
+        }
+        _ => {}
+    }
+
+    if consumed_amount.is_some() && intake_status != "refused" && consumed_unit.is_none() {
+        return Err(anyhow!(
+            "consumed_unit is required when consumed_amount is provided."
+        ));
+    }
+
+    let wording = bounded(&item.original_wording, 2000, "original_wording")?;
+    let preparation = bounded_opt(item.preparation.as_deref(), 200, "preparation")?;
+    let notes = bounded_opt(item.notes.as_deref(), 1000, "notes")?;
+
+    // Resolve food snapshot: from household catalogue item or ad-hoc snapshot.
+    let (resolved_food_id, food_version, snapshot) = if let Some(fid) = item.food_item_id {
+        let food = get_food_in(tx, household_id, fid)
+            .await?
+            .ok_or_else(|| anyhow!("Food item #{fid} not found in this household."))?;
+        (Some(food.id), Some(food.version), food.to_snapshot())
+    } else if let Some(mut snap) = item.inline_snapshot {
+        snap.food_name = bounded(&snap.food_name, 140, "food_name")?;
+        snap.brand = bounded_opt(snap.brand.as_deref(), 100, "brand")?;
+        snap.variant = bounded_opt(snap.variant.as_deref(), 120, "variant")?;
+        snap.serving_size_unit =
+            bounded_opt(snap.serving_size_unit.as_deref(), 30, "serving_size_unit")?
+                .map(|u| normalize_unit(&u));
+        snap.serving_label = bounded_opt(snap.serving_label.as_deref(), 40, "serving_label")?
+            .map(|u| normalize_unit(&u));
+        snap.nutrition_basis = bounded_opt(snap.nutrition_basis.as_deref(), 30, "nutrition_basis")?;
+        snap.nutrition_source =
+            bounded_opt(snap.nutrition_source.as_deref(), 500, "nutrition_source")?;
+        if let Some(cat) = snap.category.as_deref() {
+            one_of(cat, ALLOWED_CATEGORIES, "category")?;
+        }
+        if let Some(comp) = snap.completeness.as_deref() {
+            one_of(comp, ALLOWED_COMPLETENESS, "completeness")?;
+        }
+        let has_nutr = snap.kcal_per_basis.is_some()
+            || snap.protein_g.is_some()
+            || snap.fat_g.is_some()
+            || snap.phosphorus_mg.is_some()
+            || snap.sodium_mg.is_some();
+        if snap.nutrition_confidence.trim().is_empty() {
+            snap.nutrition_confidence = if has_nutr {
+                "estimated".into()
+            } else {
+                "unknown".into()
+            };
+        }
+        validate_nutrition_fields(
+            snap.serving_size_value,
+            snap.serving_size_unit.as_deref(),
+            snap.nutrition_basis.as_deref(),
+            snap.kcal_per_basis,
+            snap.protein_g,
+            snap.fat_g,
+            snap.phosphorus_mg,
+            snap.sodium_mg,
+            snap.moisture_pct,
+            &snap.nutrition_confidence,
+        )?;
+        for conv in &mut snap.unit_conversions {
+            let (unit, base) =
+                crate::food_library::validate_conversion(&conv.unit, conv.amount, &conv.base_unit)?;
+            conv.unit = unit;
+            conv.base_unit = base;
+            conv.id = None;
+        }
+        (None, None, snap)
+    } else {
+        return Err(anyhow!(
+            "Each item requires either food_item_id or food_name."
+        ));
+    };
+
+    let computed = compute_entry_nutrition(
+        intake_status,
+        consumed_amount,
+        consumed_unit.as_deref(),
+        item.is_approximate,
+        &snapshot,
+    );
+    let resolved = resolve_quantity(consumed_amount, consumed_unit.as_deref(), &snapshot);
+    let conversions_json = if snapshot.unit_conversions.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&snapshot.unit_conversions)?)
+    };
+
+    let row = tx
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"INSERT INTO food_diary_entries(
+                household_id,pet_id,food_item_id,meal_group_id,status,
+                intake_status,appetite,
+                offered_amount,offered_unit,consumed_amount,consumed_unit,is_approximate,
+                fed_on,fed_at,fed_time_precision,meal_label,preparation,
+                original_wording,notes,source,recorded_by,recorded_at,updated_at,
+                snapshot_food_name,snapshot_brand,snapshot_variant,snapshot_category,snapshot_completeness,
+                snapshot_serving_size_value,snapshot_serving_size_unit,snapshot_serving_label,
+                snapshot_nutrition_basis,snapshot_kcal_per_basis,snapshot_protein_g,snapshot_fat_g,
+                snapshot_phosphorus_mg,snapshot_sodium_mg,snapshot_moisture_pct,
+                snapshot_nutrition_confidence,snapshot_nutrition_source,
+                computed_kcal,computed_protein_g,computed_fat_g,computed_phosphorus_mg,computed_sodium_mg,
+                calculation_status,calculation_note,
+                food_item_version,snapshot_unit_conversions_json,resolved_amount,resolved_unit,feeding_session_id
+            ) VALUES (
+                ?,?,?,?,'active',
+                ?,?,
+                ?,?,?,?,?,
+                ?,?,?,?,?,
+                ?,?,?,?,?,?,
+                ?,?,?,?,?,
+                ?,?,?,
+                ?,?,?,?,
+                ?,?,?,
+                ?,?,
+                ?,?,?,?,?,
+                ?,?,
+                ?,?,?,?,?
+            ) RETURNING *"#,
+            [
+                household_id.into(),
+                pet_id.into(),
+                resolved_food_id.into(),
+                meal_group_id.clone().into(),
+                intake_status.into(),
+                appetite.into(),
+                offered_amount.into(),
+                offered_unit.into(),
+                consumed_amount.into(),
+                consumed_unit.into(),
+                i64::from(item.is_approximate).into(),
+                fed_on.clone().into(),
+                fed_at_clean.clone().into(),
+                fed_time_precision.into(),
+                meal_label.clone().into(),
+                preparation.into(),
+                wording.clone().into(),
+                notes.into(),
+                source.into(),
+                actor.into(),
+                now.clone().into(),
+                now.clone().into(),
+                snapshot.food_name.into(),
+                snapshot.brand.into(),
+                snapshot.variant.into(),
+                snapshot.category.into(),
+                snapshot.completeness.into(),
+                snapshot.serving_size_value.into(),
+                snapshot.serving_size_unit.into(),
+                snapshot.serving_label.into(),
+                snapshot.nutrition_basis.into(),
+                snapshot.kcal_per_basis.into(),
+                snapshot.protein_g.into(),
+                snapshot.fat_g.into(),
+                snapshot.phosphorus_mg.into(),
+                snapshot.sodium_mg.into(),
+                snapshot.moisture_pct.into(),
+                snapshot.nutrition_confidence.into(),
+                snapshot.nutrition_source.into(),
+                computed.kcal.into(),
+                computed.protein_g.into(),
+                computed.fat_g.into(),
+                computed.phosphorus_mg.into(),
+                computed.sodium_mg.into(),
+                computed.calculation_status.into(),
+                computed.calculation_note.into(),
+                food_version.into(),
+                conversions_json.into(),
+                resolved.map(|r| r.0).into(),
+                resolved.map(|r| r.1.to_owned()).into(),
+                feeding_session_id.into(),
+            ],
+        ))
+        .await?
+        .ok_or_else(|| anyhow!("failed to insert food diary entry"))?;
+    let entry = diary_entry_from_row(row)?;
+    audit(
+        tx,
+        household_id,
+        actor,
+        "food_entry.created",
+        "food_diary_entry",
+        entry.id,
+        &wording,
+        now,
+    )
+    .await?;
+    Ok(entry)
 }
 
 pub async fn get_food_entry(
@@ -3073,6 +3388,11 @@ pub async fn update_food_entry(
         is_approximate,
         &existing.snapshot,
     );
+    let resolved = resolve_quantity(
+        consumed_amount,
+        consumed_unit.as_deref(),
+        &existing.snapshot,
+    );
 
     let now = Utc::now().to_rfc3339();
     let tx = db.begin().await?;
@@ -3084,7 +3404,7 @@ pub async fn update_food_entry(
                 offered_amount=?,offered_unit=?,consumed_amount=?,consumed_unit=?,is_approximate=?,
                 fed_on=?,meal_label=?,preparation=?,original_wording=?,notes=?,updated_at=?,
                 computed_kcal=?,computed_protein_g=?,computed_fat_g=?,computed_phosphorus_mg=?,computed_sodium_mg=?,
-                calculation_status=?,calculation_note=?
+                calculation_status=?,calculation_note=?,resolved_amount=?,resolved_unit=?
                WHERE household_id=? AND id=? AND status='active' RETURNING *"#,
             [
                 intake_status.into(),
@@ -3107,6 +3427,8 @@ pub async fn update_food_entry(
                 computed.sodium_mg.into(),
                 computed.calculation_status.into(),
                 computed.calculation_note.into(),
+                resolved.map(|r| r.0).into(),
+                resolved.map(|r| r.1.to_owned()).into(),
                 household_id.into(),
                 entry_id.into(),
             ],

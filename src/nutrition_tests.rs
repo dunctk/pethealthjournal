@@ -37,6 +37,7 @@ fn snap_renal_pouch() -> NutritionSnapshot {
         moisture_pct: Some(79.0),
         nutrition_confidence: "verified".into(),
         nutrition_source: Some("Manufacturer pouch label".into()),
+        unit_conversions: Vec::new(),
     }
 }
 
