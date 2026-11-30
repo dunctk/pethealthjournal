@@ -361,6 +361,11 @@ const STRINGS: &[(&str, &str, &str)] = &[
         "Los intervalos de referencia difieren entre resultados; cada punto muestra su propio intervalo impreso (barra vertical).",
     ),
     (
+        "daily_mean_line",
+        "Some dates have several measurements: every measurement is a point; the line joins each date's average.",
+        "Algunas fechas tienen varias mediciones: cada medición es un punto; la línea une la media de cada fecha.",
+    ),
+    (
         "dashed_gap",
         "Dashed line: more than 90 days between consecutive measurements.",
         "Línea discontinua: más de 90 días entre mediciones consecutivas.",

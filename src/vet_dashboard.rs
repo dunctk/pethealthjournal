@@ -367,9 +367,12 @@ impl LabSeries {
             .filter(|o| o.date.is_some() && o.value.is_some())
     }
     fn latest_pair(&self) -> (Option<&LabObs>, Option<&LabObs>) {
+        // Change is measured against the most recent result on an earlier
+        // date, never against a repeat result from the same day.
         let dated: Vec<&LabObs> = self.dated_numeric().collect();
-        let n = dated.len();
-        (dated.last().copied(), (n >= 2).then(|| dated[n - 2]))
+        let latest = dated.last().copied();
+        let prev = latest.and_then(|l| dated.iter().rev().find(|o| o.date < l.date).copied());
+        (latest, prev)
     }
 }
 
@@ -609,6 +612,33 @@ pub struct Guide {
     pub short: String,
 }
 
+/// The connecting line passes through one value per date (the mean of that
+/// date's measurements) so repeat readings on the same day do not draw
+/// vertical zig-zags. Every individual measurement is still plotted as a
+/// point. Input must be sorted by date.
+pub fn daily_line(points: &[&PlotPoint]) -> Vec<(NaiveDate, f64)> {
+    let mut out: Vec<(NaiveDate, f64, usize)> = Vec::new();
+    for p in points {
+        match out.last_mut() {
+            Some(last) if last.0 == p.date => {
+                last.1 += p.value;
+                last.2 += 1;
+            }
+            _ => out.push((p.date, p.value, 1)),
+        }
+    }
+    out.into_iter()
+        .map(|(d, sum, n)| (d, sum / n as f64))
+        .collect()
+}
+
+/// True when any date has more than one plotted measurement.
+pub fn has_same_day_repeats(points: &[PlotPoint]) -> bool {
+    let mut days: Vec<NaiveDate> = points.iter().map(|p| p.date).collect();
+    days.sort();
+    days.windows(2).any(|w| w[0] == w[1])
+}
+
 pub struct LineChart<'a> {
     pub lang: Lang,
     pub start: NaiveDate,
@@ -745,28 +775,41 @@ pub fn render_line_chart(chart: &LineChart) -> String {
             }
         }
     }
-    for pair in points.windows(2) {
+    let line = daily_line(&points);
+    for pair in line.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        let gap = (b.date - a.date).num_days() > 90;
+        let gap = (b.0 - a.0).num_days() > 90;
         let _ = write!(
             s,
             r#"<line class="series{}" x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"/>"#,
             if gap { " gap" } else { "" },
-            xs.x(a.date),
-            y(a.value),
-            xs.x(b.date),
-            y(b.value)
+            xs.x(a.0),
+            y(a.1),
+            xs.x(b.0),
+            y(b.1)
         );
     }
+    // Scale markers to data density so frequent measurements (e.g. daily
+    // weigh-ins) stay a readable line instead of a blob of overlapping dots.
+    let base_r = if chart.compact { 4.5 } else { 5.5 };
+    let spacing = (xs.x1 - xs.x0) / points.len().max(1) as f64;
+    let dot_r = (spacing * 0.4).clamp(1.8, base_r);
+    let hit_r = (spacing * 0.6).clamp(6.0, 15.0);
+    let dense = if dot_r < base_r { " dense" } else { "" };
     for p in &points {
         let (xx, yy) = (xs.x(p.date), y(p.value));
         let cls = flag_class(p.flag.as_deref());
+        // Flagged results stay prominent even in dense series.
+        let r = if cls.is_empty() {
+            dot_r
+        } else {
+            dot_r.max(3.5)
+        };
         let _ = write!(
             s,
-            r##"<a class="pt" href="#{}" data-detail="{}"><circle class="hit" cx="{xx:.1}" cy="{yy:.1}" r="15"/><circle class="dot {cls}" cx="{xx:.1}" cy="{yy:.1}" r="{}"/><title>{}</title></a>"##,
+            r##"<a class="pt" href="#{}" data-detail="{}"><circle class="hit" cx="{xx:.1}" cy="{yy:.1}" r="{hit_r:.1}"/><circle class="dot{dense} {cls}" cx="{xx:.1}" cy="{yy:.1}" r="{r:.1}"/><title>{}</title></a>"##,
             esc(&p.anchor),
             esc(&p.title),
-            if chart.compact { 4.5 } else { 5.5 },
             esc(&p.title)
         );
     }
@@ -1024,16 +1067,18 @@ pub fn render_sync(
                             esc(&bottom_lab)
                         );
                     }
-                    for pair in inside.windows(2) {
-                        let gap = (pair[1].date - pair[0].date).num_days() > 90;
+                    let mut sorted = inside.clone();
+                    sorted.sort_by_key(|p| p.date);
+                    for pair in daily_line(&sorted).windows(2) {
+                        let gap = (pair[1].0 - pair[0].0).num_days() > 90;
                         let _ = write!(
                             s,
                             r#"<line class="series{}" x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"/>"#,
                             if gap { " gap" } else { "" },
-                            xs.x(pair[0].date),
-                            yv(pair[0].value),
-                            xs.x(pair[1].date),
-                            yv(pair[1].value)
+                            xs.x(pair[0].0),
+                            yv(pair[0].1),
+                            xs.x(pair[1].0),
+                            yv(pair[1].1)
                         );
                     }
                     for p in inside {
@@ -1545,6 +1590,20 @@ fn age_label(lang: Lang, dob: Option<&str>, today: NaiveDate) -> Option<String> 
     })
 }
 
+/// Latest weight and the most recent weight from an earlier date, so a
+/// second weigh-in on the same day is not reported as a change.
+fn previous_day_weight<'a>(
+    weights: &[&'a WeightEntry],
+) -> Option<(&'a WeightEntry, &'a WeightEntry)> {
+    let last = *weights.last()?;
+    let day = last.measured_at.date_naive();
+    let prev = weights
+        .iter()
+        .rev()
+        .find(|w| w.measured_at.date_naive() < day)?;
+    Some((last, *prev))
+}
+
 fn weight_label(lang: Lang, kg: f64) -> String {
     if kg < 1.0 {
         format!(
@@ -1846,17 +1905,14 @@ pub fn build(i: &Inputs) -> Dashboard {
     }
 
     // ----- overview: weight
-    let weight_change = match weights.len() {
-        0 | 1 => None,
-        n => {
-            let (last, prev) = (weights[n - 1], weights[n - 2]);
-            Some(format!(
-                "{} kg {} {}",
-                change(lang, prev.weight_kg, last.weight_kg, 2),
-                t(lang, "since"),
-                i18n::date(lang, prev.measured_at.date_naive())
-            ))
-        }
+    let weight_change = match previous_day_weight(&weights) {
+        None => None,
+        Some((last, prev)) => Some(format!(
+            "{} kg {} {}",
+            change(lang, prev.weight_kg, last.weight_kg, 2),
+            t(lang, "since"),
+            i18n::date(lang, prev.measured_at.date_naive())
+        )),
     };
 
     // ----- overview: owner-recorded symptoms in 30 days
@@ -2199,6 +2255,9 @@ fn marker_block(i: &Inputs, s: &LabSeries, compact: bool, guides: &[Guide]) -> C
     {
         notes.push(t(lang, "dashed_gap").into());
     }
+    if has_same_day_repeats(&points) {
+        notes.push(t(lang, "daily_mean_line").into());
+    }
     let unplotted = s
         .obs
         .iter()
@@ -2418,7 +2477,7 @@ fn build_trends(
         .filter(|p| p.date >= view.start && p.date <= view.end)
         .count();
     let wlast = weights.last();
-    let wprev = (weights.len() >= 2).then(|| weights[weights.len() - 2]);
+    let wprev = previous_day_weight(weights).map(|(_, p)| p);
     let weight = ChartBlock {
         id: "weight-chart".into(),
         title: t(lang, "weight").into(),
@@ -2475,13 +2534,18 @@ fn build_trends(
                 ..Default::default()
             })
             .collect(),
-        notes: if points
-            .windows(2)
-            .any(|p| (p[1].date - p[0].date).num_days() > 90)
-        {
-            vec![t(lang, "dashed_gap").into()]
-        } else {
-            Vec::new()
+        notes: {
+            let mut notes: Vec<String> = Vec::new();
+            if points
+                .windows(2)
+                .any(|p| (p[1].date - p[0].date).num_days() > 90)
+            {
+                notes.push(t(lang, "dashed_gap").into());
+            }
+            if has_same_day_repeats(&points) {
+                notes.push(t(lang, "daily_mean_line").into());
+            }
+            notes
         },
         pin: None,
     };
@@ -3589,7 +3653,47 @@ mod tests {
     }
 
     #[test]
-    fn same_day_results_both_plot_and_change_uses_latest_two() {
+    fn same_day_repeats_plot_every_point_but_line_uses_daily_mean() {
+        let d = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        let p = |day: NaiveDate, v: f64| PlotPoint {
+            date: day,
+            value: v,
+            anchor: "a".into(),
+            title: String::new(),
+            flag: None,
+            range: None,
+        };
+        let pts = vec![p(d, 4.0), p(d, 4.4), p(d + Duration::days(5), 4.1)];
+        let refs: Vec<&PlotPoint> = pts.iter().collect();
+        let line = daily_line(&refs);
+        assert_eq!(line.len(), 2);
+        assert!((line[0].1 - 4.2).abs() < 1e-9);
+        assert!(has_same_day_repeats(&pts));
+        let svg = render_line_chart(&LineChart {
+            lang: Lang::En,
+            start: d,
+            end: d + Duration::days(10),
+            points: &pts,
+            band: None,
+            guides: &[],
+            aria: "w",
+            height: 200.0,
+            compact: false,
+        });
+        assert_eq!(
+            svg.matches("class=\"series").count(),
+            1,
+            "no vertical same-day segment"
+        );
+        assert_eq!(
+            svg.matches("class=\"dot").count(),
+            3,
+            "every measurement plotted"
+        );
+    }
+
+    #[test]
+    fn same_day_results_all_plot_and_change_needs_an_earlier_date() {
         let mut a = report(1, Some("2026-03-01"), "ALT", Some(40.0), "U/L", "10-100");
         let b = report(2, Some("2026-03-01"), "ALT", Some(60.0), "U/L", "10-100");
         a.results.extend(b.results.clone());
@@ -3597,6 +3701,15 @@ mod tests {
         assert_eq!(s[0].dated_numeric().count(), 3);
         let (latest, prev) = s[0].latest_pair();
         assert_eq!(latest.unwrap().report_id, 2);
-        assert!(prev.is_some());
+        assert!(
+            prev.is_none(),
+            "same-day repeats are not a change over time"
+        );
+        let c = report(3, Some("2026-02-01"), "ALT", Some(30.0), "U/L", "10-100");
+        let mut a = report(1, Some("2026-03-01"), "ALT", Some(40.0), "U/L", "");
+        a.results
+            .extend(report(2, Some("2026-03-01"), "ALT", Some(60.0), "U/L", "").results);
+        let s = lab_series(Lang::En, &[c, a]);
+        assert_eq!(s[0].latest_pair().1.unwrap().report_id, 3);
     }
 }

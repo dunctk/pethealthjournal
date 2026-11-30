@@ -12,7 +12,7 @@
   --text: #f2f6f7;
   --soft: #b3bdc2;
   --muted: #7c8990;
-  --accent: var(--brand-400);
+  --accent: var(--brand-400, #2bc47f);
   --accent-dim: #0a3225;
   --info: #5db3f5;
   --info-dim: #0b2940;
@@ -23,8 +23,8 @@
   --violet: #b9a3ff;
   --radius: 12px;
   --nav-w: 13.5rem;
-  --font: var(--brand-font);
-  --mono: var(--brand-mono);
+  --font: var(--brand-font, ui-sans-serif, system-ui, sans-serif);
+  --mono: var(--brand-mono, ui-monospace, monospace);
 }
 
 * { box-sizing: border-box; }
@@ -170,6 +170,7 @@ svg.chart-compact .ylab, svg.chart-compact .xlab { font-size: 15px; }
 svg .series { stroke: var(--accent); stroke-width: 2.6; fill: none; stroke-linecap: round; }
 svg .series.gap { stroke-dasharray: 5 5; opacity: .6; }
 svg .dot { fill: #8ae4bf; stroke: #062218; stroke-width: 2; }
+svg .dot.dense { stroke-width: 0; }
 svg .dot.flag-high { fill: var(--danger); }
 svg .dot.flag-low { fill: var(--info); }
 svg .hit { fill: transparent; }
